@@ -27,12 +27,13 @@
     .\Setup-Hermes.ps1 -Mode imagegen     # 이미지 생성/편집 모델 구성만 (재)적용
 .EXAMPLE
     .\Setup-Hermes.ps1 -Mode guards       # 반복 루프 가드(degeneracy-guard) 구성만 (재)적용
+    .\Setup-Hermes.ps1 -Mode sync          # 기 설치 PC에 팀 표준 설정만 재적용(프로바이더/이미지/스킬/가드)
 .EXAMPLE
     .\Setup-Hermes.ps1 -DryRun            # 무엇을 실행할지 계획만 출력 (변경 없음)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('install', 'update', 'systemupdate', 'check', 'provider', 'imagegen', 'guards')]
+    [ValidateSet('install', 'update', 'systemupdate', 'check', 'provider', 'imagegen', 'guards', 'sync')]
     [string]$Mode = 'install',
 
     [ValidateSet('minimal', 'standard', 'cad')]
@@ -1219,6 +1220,19 @@ function Run-Check {
     Add-Result 'SolidWorks' $(if ($sw) { 'OK' } else { 'WARN' }) $(if ($sw) { ($sw | Select-Object -First 3 -ExpandProperty Name) -join ', ' } else { '미설치' })
 }
 
+function Run-SyncConfig {
+    <# 기 설치 PC용: 팀 표준 구성만 수렴한다(전체 업데이트 아님).
+       순서 = 전체 업데이트의 '팀 구성 수렴' 블록과 동일: 프로바이더 -> 이미지 생성 -> 스킬 번들 -> 반복 루프 가드.
+       winget/scoop/hermes 업데이트나 Desktop 재빌드는 수행하지 않는다. 멱등: 이미 반영된 항목은 SKIP.
+       DryRun 은 Invoke-Native 의 전역 게이트([DRY] 계획 출력)로 보호된다. #>
+    Write-Hdr '팀 표준 설정 재적용 (프로바이더/이미지/스킬/가드)'
+    if (-not (Get-HermesExe)) { Add-Result '팀 구성' 'FAIL' 'hermes 실행 파일 없음 - Install-Hermes.bat(전체 설치)를 먼저 실행'; return }
+    Step-Provider
+    Step-ImageGen
+    Step-Skills
+    Step-DegeneracyGuard
+}
+
 function Show-Summary {
     Write-Hdr '결과 요약'
     $tbl = ($script:Results | Format-Table -AutoSize | Out-String -Width 200)
@@ -1262,6 +1276,7 @@ try {
         'provider'     { Step-Provider }
         'imagegen'     { Step-ImageGen; Step-Skills }
         'guards'       { Step-DegeneracyGuard }
+        'sync'         { Run-SyncConfig }
         'check'        { Run-Check }
     }
     Show-Summary

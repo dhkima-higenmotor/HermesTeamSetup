@@ -11,6 +11,7 @@
 | `Install-Hermes.bat` | 더블클릭 설치 (기본: standard + Desktop 소스 빌드 + Portal 로그인 + Gateway 등록) |
 | `Check-Hermes.bat` | 더블클릭 상태 점검 (**읽기 전용**, 아무것도 변경하지 않음) |
 | `Update-Hermes.bat` | 더블클릭 **전체 시스템 업데이트** (winget → scoop → hermes → desktop → 재실행) |
+| `Sync-Hermes-Config.bat` | 더블클릭 팀 표준 설정 재적용 (기 설치 PC: 프로바이더·이미지·스킬·가드, 업데이트 없음) |
 | `Setup-Hermes.ps1` | 실제 엔진 (PowerShell 5.1 이상) |
 | `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
 | `plugins/image_gen/qwen-local/` | 팀 표준 이미지 생성/편집 플러그인 번들 (배포 대상: `%LOCALAPPDATA%\hermes\plugins\`) |
@@ -51,11 +52,12 @@ git clone "\\hmcwfs01\기술연구소$\58-3 기구팀 공유폴더\HermesTeamSet
 # 관리용 최소 구성 (GUI 도구 제외)
 .\Setup-Hermes.ps1 -SetupProfile minimal -Desktop none
 
-# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성 / 가드 구성
+# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성 / 가드 구성 / 팀 설정 재적용
 .\Setup-Hermes.ps1 -Mode check
 .\Setup-Hermes.ps1 -Mode update          # = -Mode systemupdate (전체 시스템 업데이트)
 .\Setup-Hermes.ps1 -Mode imagegen        # 이미지 생성/편집 구성만 (재)적용
 .\Setup-Hermes.ps1 -Mode guards          # 반복 루프 가드(degeneracy-guard) 구성만 (재)적용
+.\Setup-Hermes.ps1 -Mode sync            # 기 설치 PC에 팀 표준 설정만 재적용
 ```
 
 ### 3) 무인 설치 (RMM/SCCM 등)
@@ -178,6 +180,19 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 
 **토글** (`hermes-setup.json` > `systemUpdate`): `winget` / `scoop` / `hermes` 세그먼트,
 `restartRunning`(재실행queue), `wingetTimeoutSeconds`(기본 3600).
+## 기 설치 PC에 팀 설정 반영 (`-Mode sync` / `Sync-Hermes-Config.bat`)
+
+Hermes 를 이미 설치한 PC 에서 **전체 업데이트 없이** 최신 팀 표준 설정만 다시 적용합니다.
+`Sync-Hermes-Config.bat` 더블클릭(또는 `-Mode sync`)이 수행하는 일은 전부 다음과 같습니다:
+
+1. 프로바이더/모델 구성 재적용 (게이트웨이 도달성 확인 + `config set` + 반영 검증 + 실추론 1회)
+2. 이미지 생성/편집 모델 구성 재적용 (플러그인 번들 배포 + 활성화 + config 기록)
+3. 팀 표준 스킬 번들 재배포 (해시 비교 멱등)
+4. 반복 루프 가드(degeneracy-guard) 설치/활성화 + doctor/read-back 검증
+
+제약: winget/scoop/hermes 업데이트, Desktop 재빌드, 프로세스 종료/재실행은 수행하지 않습니다.
+이미 반영된 PC 에서는 각 단계가 SKIP 을 보고하고(멱등), 네트워크(GitHub) 차단 시 가드 단계는 WARN 만 냅니다.
+수동 실행: `.\Setup-Hermes.ps1 -Mode sync [-DryRun]`
 
 ## 반복 루프 가드 (`-Mode guards`)
 
