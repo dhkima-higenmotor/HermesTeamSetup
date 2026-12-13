@@ -5,7 +5,8 @@
 .DESCRIPTION
     1) Scoop 설치/확인  2) 버킷·aria2 구성  3) 프로파일별 도구 설치
     4) Hermes Agent 공식 설치 스크립트로 설치  5) 팀 표준 LLM 프로바이더/모델 자동 구성
-    6) Desktop 빌드/바로가기  7) 선택: Portal 로그인, Gateway 상주 서비스, 백업, SolidWorks 감지
+    6) 팀 표준 이미지 생성/편집(qwen-local) 구성 + 플러그인/스킬 번들 배포
+    7) Desktop 빌드/바로가기  8) 선택: Portal 로그인, Gateway 상주 서비스, 백업, SolidWorks 감지
 
     ※ Hermes Agent는 Scoop 버킷에 존재하지 않으며 공식 지원 경로가 아닙니다(실측 확인).
       따라서 Scoop은 도구체인, Hermes는 공식 install.ps1 로 설치합니다.
@@ -19,13 +20,17 @@
 .EXAMPLE
     .\Setup-Hermes.ps1 -Mode check        # 변경 없이 상태만 점검 (읽기 전용)
 .EXAMPLE
-    .\Setup-Hermes.ps1 -Mode update       # scoop + hermes + desktop 갱신
+    .\Setup-Hermes.ps1 -Mode update       # 전체 시스템 업데이트 (winget + scoop + hermes + desktop + 재실행)
+.EXAMPLE
+    .\Setup-Hermes.ps1 -Mode systemupdate # -Mode update 와 동일한 루틴 (명시 별칭)
+.EXAMPLE
+    .\Setup-Hermes.ps1 -Mode imagegen     # 이미지 생성/편집 모델 구성만 (재)적용
 .EXAMPLE
     .\Setup-Hermes.ps1 -DryRun            # 무엇을 실행할지 계획만 출력 (변경 없음)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('install', 'update', 'check', 'provider')]
+    [ValidateSet('install', 'update', 'systemupdate', 'check', 'provider', 'imagegen')]
     [string]$Mode = 'install',
 
     [ValidateSet('minimal', 'standard', 'cad')]
@@ -192,6 +197,132 @@ function Get-HermesExe {
     return $null
 }
 
+function Get-SessionContext {
+    <# 이 스크립트의 조상 PID 집합 + 'Hermes 세션 내부에서 실행 중인지'를 한 번에 판정한다.
+       조상 체이는 업데이트 종료 대상에서 절대 제외된다(자가 종료 방지). #>
+    $pids = @{}
+    $inside = $false
+    try {
+        $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+        $guard = 0
+        while ($cur -and $guard -lt 40) {
+            $guard++
+            $pids[[int]$cur.ProcessId] = $true
+            $nm = [string]$cur.Name
+            $cm = [string]$cur.CommandLine
+            if ($nm -match '^(Hermes|hermes)\.exe$' -or $cm -match 'hermes_cli\.main') { $inside = $true }
+            $ppid = [int]$cur.ParentProcessId
+            if (-not $ppid) { break }
+            $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$ppid" -ErrorAction SilentlyContinue
+        }
+    }
+    catch { $pids[$PID] = $true }
+    return [pscustomobject]@{ ExcludePids = $pids; InsideHermes = $inside }
+}
+
+function Get-UpdateTargets {
+    <# 업데이트 관련 실행 중 프로세스 스냅샷(조상 체이는 제외).
+       Kind: desktop(Hermes.exe) / gateway(hermes_cli.main gateway) / hermes(기타 세션) / scoop(scoop\apps 경로) #>
+    param([hashtable]$ExcludePids = @{})
+    $desktopRoot = (Join-Path $env:LOCALAPPDATA 'hermes\hermes-agent\apps\desktop').ToLower()
+    $hermesRoot  = (Join-Path $env:LOCALAPPDATA 'hermes').ToLower()
+    $scoopRoot   = (Join-Path $env:USERPROFILE 'scoop\apps').ToLower()
+    $out = New-Object System.Collections.ArrayList
+    foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        $procId = [int]$p.ProcessId
+        if ($ExcludePids.ContainsKey($procId)) { continue }
+        $name = [string]$p.Name
+        $exe  = [string]$p.ExecutablePath
+        $cmd  = [string]$p.CommandLine
+        $exel = $exe.ToLower()
+        $kind = $null
+        if ($name -eq 'Hermes.exe' -and $exel.StartsWith($desktopRoot)) { $kind = 'desktop' }
+        elseif ($cmd -match 'hermes_cli\.main\s+gateway') { $kind = 'gateway' }
+        elseif ($cmd -match 'hermes_cli\.main' -or ($exel.StartsWith($hermesRoot) -and $name -match '^hermes')) { $kind = 'hermes' }
+        elseif ($exel.StartsWith($scoopRoot)) { $kind = 'scoop' }
+        if ($kind) {
+            [void]$out.Add([pscustomobject]@{ Pid = $procId; ProcName = $name; ExePath = $exe; Kind = $kind; CommandLine = $cmd; Stopped = $false })
+        }
+    }
+    return @($out)
+}
+
+function Stop-UpdateTargets {
+    <# 우아 종료(CloseMainWindow, 4초 대기) 후 강제 종료(2초 대기), 잔존 프로세스 이름 배열을 반환한다.
+       DryRun 에서는 실제 종료하지 않고 계획만 보고한다. #>
+    param([object[]]$Targets)
+    $alive = @()
+    if (-not $Targets -or @($Targets).Count -eq 0) { return $alive }
+    if ($DryRun) {
+        $names = ((@($Targets) | ForEach-Object { $_.ProcName }) | Select-Object -Unique) -join ', '
+        Add-Result '프로세스 종료' 'OK' ('dry-run: ' + @($Targets).Count + ' 개 종료 예정 (' + $names + ')')
+        return $alive
+    }
+    foreach ($t in $Targets) {
+        try { $p = Get-Process -Id $t.Pid -ErrorAction Stop; [void]$p.CloseMainWindow() } catch {}
+    }
+    Start-Sleep -Seconds 4
+    foreach ($t in $Targets) {
+        try { if (Get-Process -Id $t.Pid -ErrorAction Stop) { Stop-Process -Id $t.Pid -Force -ErrorAction Stop } } catch {}
+    }
+    Start-Sleep -Seconds 2
+    foreach ($t in $Targets) { if (Get-Process -Id $t.Pid -ErrorAction SilentlyContinue) { $alive += $t.ProcName } }
+    return $alive
+}
+
+function Restart-UpdateTargets {
+    <# 업데이트 전 실행 중이었고 이번 실행에서 종료한 대상만 재실행한다.
+       desktop/scoop: 실행 파일 경로로 Start-Process(경로당 1회, Electron 다중 프로세스 중복 방지) /
+       gateway: 게이트웨이 복구(스케줄 작업이면 hermes gateway start, 아니면 백그라운드 run) /
+       hermes(인터랙티브 세션): 재실행하지 않음. #>
+    param([object[]]$Targets, [string]$HermesExe)
+    $stopped = @($Targets | Where-Object { $_.Stopped })
+    if ($stopped.Count -eq 0) { Add-Result '재실행' 'SKIP' '업데이트 중 종료한 프로세스 없음'; return }
+    if ($DryRun) {
+        $names = (($stopped | ForEach-Object { $_.ProcName }) | Select-Object -Unique) -join ', '
+        Add-Result '재실행' 'OK' ('dry-run: ' + $stopped.Count + ' 개 재실행 예정 (' + $names + ')')
+        return
+    }
+    $seenExe = @{}
+    $gwRestarted = $false
+    foreach ($t in $stopped) {
+        if ($t.Kind -eq 'hermes') { continue }   # 인터랙티브 세션은 재실행하지 않음
+        if ($t.Kind -eq 'gateway') {
+            if ($gwRestarted) { continue }
+            $gwRestarted = $true
+            if (-not $HermesExe) { Add-Result '게이트웨이 재시작' 'WARN' 'hermes 실행 파일 없음'; continue }
+            $task = Get-ScheduledTask -TaskName 'Hermes_Gateway' -ErrorAction SilentlyContinue
+            if ($task) {
+                Invoke-Native -Exe $HermesExe -Arguments (Get-HermesArgs @('gateway', 'start')) -TimeoutSec 120 | Out-Null
+            }
+            else {
+                try { Start-Process -FilePath $HermesExe -ArgumentList @('gateway', 'run') -WindowStyle Hidden -ErrorAction Stop } catch {}
+            }
+            $up = $false
+            foreach ($i in 1..8) {
+                Start-Sleep -Seconds 2
+                $up = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+                        Where-Object { [string]$_.CommandLine -match 'hermes_cli\.main\s+gateway' }).Count -gt 0
+                if ($up) { break }
+            }
+            Add-Result '게이트웨이 재시작' $(if ($up) { 'OK' } else { 'WARN' }) $(if ($task) { 'hermes gateway start (스케줄 작업)' } else { '백그라운드 hermes gateway run' })
+            continue
+        }
+        if (-not $t.ExePath -or -not (Test-Path -LiteralPath $t.ExePath)) {
+            Add-Result ('재실행 ' + $t.ProcName) 'WARN' '실행 파일 경로 소실'
+            continue
+        }
+        $k = $t.ExePath.ToLower()
+        if ($seenExe.ContainsKey($k)) { continue }
+        $seenExe[$k] = $true
+        try {
+            Start-Process -FilePath $t.ExePath -ErrorAction Stop | Out-Null
+            Add-Result ('재실행 ' + $t.ProcName) 'OK' $t.ExePath
+        }
+        catch { Add-Result ('재실행 ' + $t.ProcName) 'WARN' $_.Exception.Message }
+    }
+}
+
 function Get-ProviderConfig {
     <# 팀 표준 LLM 게이트웨이. 값은 hermes-setup.json 의 provider 섹션이 유일한 출처다. #>
     $pv = $script:Cfg.provider
@@ -289,6 +420,109 @@ function Step-Provider {
     if ($DryRun) { Add-Result '실추론 검증' 'OK' 'dry-run: 생략'; return }
     $t = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('chat', '-q', '한 단어로만 답해: OK')) -TimeoutSec 240 -ReadOnly
     Add-Result '실추론 검증' $(if ($t.Code -eq 0) { 'OK' } else { 'WARN' }) ('exit=' + $t.Code)
+}
+
+function Step-ImageGen {
+    <# 팀 표준 이미지 생성/편집 모델(qwen-local) 구성.
+       (1) 프로젝트 번들 플러그인을 %LOCALAPPDATA%\hermes\plugins\ 에 배포
+       (2) hermes plugins enable 로 활성화 (멱등)
+       (3) 서비스 도달성 확인  (4) config 기록  (5) 반영 확인 #>
+    Write-Hdr 'STEP 8c. 이미지 생성/편집 모델 구성 (hermes-setup.json > imageGen)'
+    $ig = $null
+    if ($script:Cfg.PSObject.Properties['imageGen']) { $ig = $script:Cfg.imageGen }
+    if (-not $ig -or -not $ig.enabled) { Add-Result '이미지 구성' 'SKIP' 'imageGen.enabled = false 또는 섹션 없음'; return }
+    $hexe = Get-HermesExe
+    if (-not $hexe) { Add-Result '이미지 구성' 'FAIL' 'hermes 실행 파일 없음'; return }
+    $provider = [string]$ig.provider; if (-not $provider) { $provider = 'qwen-local' }
+    $model    = [string]$ig.model
+    $baseUrl  = [string]$ig.baseUrl
+
+    # (1) 번들 플러그인 배포: 프로젝트 plugins\image_gen\<provider> -> %LOCALAPPDATA%\hermes\plugins\image_gen\<provider>
+    $src = Join-Path $PSScriptRoot ('plugins\image_gen\' + $provider)
+    if (Test-Path -LiteralPath $src) {
+        $dst = Join-Path $env:LOCALAPPDATA ('hermes\plugins\image_gen\' + $provider)
+        $new = 0; $same = 0
+        foreach ($f in (Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object { $_.FullName -notmatch '__pycache__' })) {
+            $rel    = $f.FullName.Substring($src.Length).TrimStart('\')
+            $target = Join-Path $dst $rel
+            $h1 = (Get-FileHash -LiteralPath $f.FullName -Algorithm MD5).Hash
+            $h2 = $null
+            if (Test-Path -LiteralPath $target) { $h2 = (Get-FileHash -LiteralPath $target -Algorithm MD5).Hash }
+            if ($h1 -eq $h2) { $same++; continue }
+            if ($DryRun) { Add-Result ('플러그인 파일 ' + $rel) 'OK' 'dry-run: 복사 예정'; $new++; continue }
+            $tDir = Split-Path -Parent $target
+            if (-not (Test-Path -LiteralPath $tDir)) { New-Item -ItemType Directory -Force -Path $tDir | Out-Null }
+            Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+            $new++
+        }
+        Add-Result ('플러그인 배포 ' + $provider) 'OK' ('신규/변경 ' + $new + ' 개, 동일 ' + $same + ' 개')
+        # (2) 활성화 (멱등: 이미 활성화면 exit 0, 선언적 capability 가 없어 신규 PC에서도 비대화면)
+        if (-not $DryRun) {
+            $e = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('plugins', 'enable', ('image_gen/' + $provider))) -TimeoutSec 180
+            $eTxt = (((@($e.Out) + @($e.Err)) -join ' ') -replace '\s+', ' ').Trim()
+            Add-Result ('플러그인 활성화 ' + $provider) $(if ($e.Code -eq 0) { 'OK' } else { 'WARN' }) $(if ($eTxt) { $eTxt } else { "exit=$($e.Code)" })
+        }
+    }
+    else {
+        Add-Result '플러그인 번들' 'WARN' ('번들 디렉토리 없음: ' + $src)
+    }
+
+    # (3) 서비스 도달성 확인 (실패해도 구성은 쓴다 - 오프라인/타망에서 재실행하면 반영됨)
+    if (-not $DryRun -and $baseUrl) {
+        $murl = $baseUrl.TrimEnd('/') + '/models'
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $murl -TimeoutSec 10 -ErrorAction Stop
+            $found = ([string]$resp.Content).Contains($model)
+            Add-Result '이미지 서비스 도달성' $(if ($found) { 'OK' } else { 'WARN' }) ($murl + ' / 모델 ' + $(if ($found) { '확인' } else { '목록에 없음' }))
+        }
+        catch { Add-Result '이미지 서비스 도달성' 'WARN' ($murl + ' -> ' + $_.Exception.Message) }
+    }
+
+    # (4) config 반영
+    $sets = @(
+        @('image_gen.provider', $provider),
+        @('image_gen.model', $model),
+        @('image_gen.' + $provider + '.base_url', $baseUrl),
+        @('image_gen.' + $provider + '.model', $model)
+    )
+    foreach ($s in $sets) {
+        $r = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('config', 'set', $s[0], [string]$s[1])) -TimeoutSec 120
+        Add-Result ('config set ' + $s[0]) $(if ($r.Code -eq 0) { 'OK' } else { 'FAIL' }) ([string]$s[1])
+    }
+
+    # (5) 반영 확인 (읽기 백)
+    $g = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('config', 'get', 'image_gen.provider')) -TimeoutSec 120 -ReadOnly
+    $got = ([string](@($g.Out) | Select-Object -First 1)).Trim()
+    Add-Result 'image_gen.provider 반영' $(if ($got -eq $provider) { 'OK' } else { 'FAIL' }) $(if ($got) { $got } else { '값 없음' })
+}
+
+function Step-Skills {
+    <# 팀 표준 스킬 번들 배포: 프로젝트 skills\ 이하를 %LOCALAPPDATA%\hermes\skills\ 에
+       내용 해시 비교로 멱등 복사한다. #>
+    Write-Hdr 'STEP 8d. 팀 표준 스킬 배포 (프로젝트 skills\ -> %LOCALAPPDATA%\hermes\skills\)'
+    $src = Join-Path $PSScriptRoot 'skills'
+    $dst = Join-Path $env:LOCALAPPDATA 'hermes\skills'
+    if (-not (Test-Path -LiteralPath $src)) { Add-Result '스킬 배포' 'SKIP' '번들 스킬 없음'; return }
+    $names = @()
+    $new = 0; $same = 0
+    foreach ($sdir in (Get-ChildItem -LiteralPath $src -Directory)) {
+        $names += $sdir.Name
+        foreach ($f in (Get-ChildItem -LiteralPath $sdir.FullName -Recurse -File)) {
+            $rel    = $f.FullName.Substring($sdir.FullName.Length).TrimStart('\')
+            $target = Join-Path $dst ($sdir.Name + '\' + $rel)
+            $h1 = (Get-FileHash -LiteralPath $f.FullName -Algorithm MD5).Hash
+            $h2 = $null
+            if (Test-Path -LiteralPath $target) { $h2 = (Get-FileHash -LiteralPath $target -Algorithm MD5).Hash }
+            if ($h1 -eq $h2) { $same++; continue }
+            if ($DryRun) { Add-Result ('스킬 파일 ' + $sdir.Name + '/' + $rel) 'OK' 'dry-run: 복사 예정'; $new++; continue }
+            $tDir = Split-Path -Parent $target
+            if (-not (Test-Path -LiteralPath $tDir)) { New-Item -ItemType Directory -Force -Path $tDir | Out-Null }
+            Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+            $new++
+        }
+    }
+    if ($names.Count -eq 0) { Add-Result '스킬 배포' 'SKIP' '번들 스킬 없음'; return }
+    Add-Result '스킬 배포' 'OK' ([string]$names.Count + ' 개 스킬 (' + ($names -join ', ') + ') - 신규/변경 ' + $new + ', 동일 ' + $same)
 }
 
 function Get-ScoopCmd {
@@ -626,34 +860,204 @@ function Run-Install {
     if (-not $SkipScoop) { Step-ExecPolicy; Step-Scoop; Step-ScoopConfig }
     if (-not $SkipApps -and -not $SkipScoop) { Step-ScoopApps; Step-ScoopVerify }
     Step-Tweaks
-    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-Desktop }
+    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-ImageGen; Step-Skills; Step-Desktop }
     Step-Gateway
     Step-Portal
     Step-Backup
     Step-SolidWorks
 }
 
-function Run-Update {
-    Write-Hdr '갱신 모드 (Scoop -> Hermes -> Desktop 순서 필수)'
+function Step-WingetUpdate {
+    <# winget 패키지 전체 업그레이드. 업그레이드 목록과 이름이 일치하는 실행 중 프로세스를
+       먼저 종료한다(휴리스틱: 앱 설치 루트 내 executable 이름 단어 경계 매칭, 3자 이상). #>
+    param([System.Collections.ArrayList]$Targets, [hashtable]$ExcludePids)
+    Write-Hdr 'UPDATE-1. winget 패키지 갱신'
+    $wgExe = $null
+    $g = Get-Command winget -ErrorAction SilentlyContinue
+    if ($g) { $wgExe = $g.Source }
+    else {
+        $cand = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+        if (Test-Path -LiteralPath $cand) { $wgExe = $cand }
+    }
+    if (-not $wgExe) { Add-Result 'winget 갱신' 'SKIP' 'winget 미설치 (Microsoft.DesktopAppInstaller)'; return }
+
+    # (1) 업그레이드 가능 목록 + 이름 매칭 실행 중 프로세스 종료
+    $list = Invoke-Native -Exe $wgExe -Arguments @('upgrade', '--accept-source-agreements') -TimeoutSec 300 -ReadOnly
+    $lowTxt = (((@($list.Out) + @($list.Err)) -join "`n")).ToLower()
+    $roots = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs').ToLower(),
+        "$env:ProgramFiles\".ToLower(),
+        "${env:ProgramFiles(x86)}\".ToLower()
+    )
+    $scoopLow  = (Join-Path $env:USERPROFILE 'scoop\apps').ToLower()
+    $hermesLow = (Join-Path $env:LOCALAPPDATA 'hermes').ToLower()
+    $matched = New-Object System.Collections.ArrayList
+    foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        $procId = [int]$p.ProcessId
+        if ($ExcludePids.ContainsKey($procId)) { continue }
+        $exe = [string]$p.ExecutablePath
+        if (-not $exe) { continue }
+        $exel = $exe.ToLower()
+        $inRoot = $false
+        foreach ($r in $roots) { if ($exel.StartsWith($r)) { $inRoot = $true; break } }
+        if (-not $inRoot) { continue }
+        if ($exel.StartsWith($scoopLow) -or $exel.StartsWith($hermesLow)) { continue }  # 다른 스텝이 처리
+        $name = [IO.Path]::GetFileNameWithoutExtension($exe).ToLower()
+        if ($name.Length -lt 3) { continue }
+        if ($lowTxt -match ('(?<![a-z0-9])' + [regex]::Escape($name) + '(?![a-z0-9])')) {
+            [void]$matched.Add([pscustomobject]@{ Pid = $procId; ProcName = $p.Name; ExePath = $exe; Kind = 'winget'; CommandLine = [string]$p.CommandLine; Stopped = $false })
+        }
+    }
+    if ($matched.Count -gt 0) {
+        $names = (($matched | ForEach-Object { $_.ProcName }) | Select-Object -Unique) -join ', '
+        Write-Log ('  업그레이드 목록과 이름이 일치하는 실행 중 프로세스 종료: ' + $names) 'Yellow'
+        $alive = Stop-UpdateTargets -Targets @($matched)
+        foreach ($t in $matched) { $t.Stopped = $true; [void]$Targets.Add($t) }
+        Add-Result 'winget 대상 프로세스 종료' $(if (@($alive).Count -eq 0) { 'OK' } else { 'WARN' }) $(if (@($alive).Count -eq 0) { $names } else { '잔존: ' + (($alive | Select-Object -Unique) -join ', ') })
+    }
+    else {
+        Add-Result 'winget 대상 프로세스' 'OK' '일치하는 실행 중 프로세스 없음'
+    }
+
+    # (2) 업그레이드 실행
+    $to = 3600
+    if ($script:Cfg.PSObject.Properties['systemUpdate'] -and $script:Cfg.systemUpdate.PSObject.Properties['wingetTimeoutSeconds']) {
+        $to = [int]$script:Cfg.systemUpdate.wingetTimeoutSeconds
+    }
+    $r = Invoke-Native -Exe $wgExe -Arguments @('upgrade', '--all', '--silent', '--accept-package-agreements', '--accept-source-agreements') -TimeoutSec $to
+    if ($r.TimedOut) { Add-Result 'winget upgrade --all' 'FAIL' "타임아웃 ${to}s"; return }
+    $tail = (((@($r.Out) + @($r.Err)) | Where-Object { $_ } | Select-Object -Last 4) -join ' | ')
+    Add-Result 'winget upgrade --all' $(if ($r.Code -eq 0) { 'OK' } else { 'WARN' }) ("exit=$($r.Code) " + $tail)
+}
+
+function Step-ScoopSystemUpdate {
+    <# Scoop 본체/버킷/앱 갱신. 실행 중 Scoop 앱(scoop\apps 경로)을 먼저 종료한다. #>
+    param([System.Collections.ArrayList]$Targets, [hashtable]$ExcludePids)
+    Write-Hdr 'UPDATE-2. Scoop 본체/버킷/앱 갱신'
     $script:Scoop = Get-ScoopCmd
-    if ($script:Scoop) {
-        $a = Invoke-Native -Exe $script:Scoop -Arguments @('update') -TimeoutSec 900
-        Add-Result 'scoop update (본체/버킷)' $(if ($a.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($a.Code)"
-        $b = Invoke-Native -Exe $script:Scoop -Arguments @('update', '--all') -TimeoutSec 2400
-        Add-Result 'scoop update --all (앱)' $(if ($b.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($b.Code)"
-        $st = Invoke-Native -Exe $script:Scoop -Arguments @('status') -TimeoutSec 180 -ReadOnly
-        Write-Log ((@($st.Out) | Select-Object -Last 12) -join "`n") 'DarkGray'
+    if (-not $script:Scoop) { Add-Result 'Scoop 갱신' 'SKIP' 'Scoop 없음'; return }
+
+    # (1) 실행 중 Scoop 앱 종료 후 갱신 ("still running" 오류 사전 방지)
+    $run = @(Get-UpdateTargets -ExcludePids $ExcludePids | Where-Object { $_.Kind -eq 'scoop' })
+    if ($run.Count -gt 0) {
+        $names = (($run | ForEach-Object { $_.ProcName }) | Select-Object -Unique) -join ', '
+        Write-Log ('  실행 중 Scoop 앱 종료 후 갱신: ' + $names) 'Yellow'
+        $alive = Stop-UpdateTargets -Targets $run
+        foreach ($t in $run) { $t.Stopped = $true; [void]$Targets.Add($t) }
+        Add-Result 'scoop 대상 프로세스 종료' $(if (@($alive).Count -eq 0) { 'OK' } else { 'WARN' }) $(if (@($alive).Count -eq 0) { $names } else { '잔존: ' + (($alive | Select-Object -Unique) -join ', ') })
     }
+
+    # (2) 본체 + 버킷 (scoop update 인자 없음 = Sync-Scoop + Sync-Bucket), 이후 앱 전체
+    $a = Invoke-Native -Exe $script:Scoop -Arguments @('update') -TimeoutSec 900
+    Add-Result 'scoop update (본체/버킷)' $(if ($a.Code -eq 0) { 'OK' } else { 'WARN' }) ("exit=$($a.Code)")
+    $b = Invoke-Native -Exe $script:Scoop -Arguments @('update', '--all') -TimeoutSec 2400
+    if ($b.Code -eq 0) { Add-Result 'scoop update --all (앱)' 'OK' 'exit=0' }
+    else {
+        $tail = (((@($b.Out) + @($b.Err)) | Where-Object { $_ } | Select-Object -Last 4) -join ' | ')
+        Add-Result 'scoop update --all (앱)' 'WARN' ("exit=$($b.Code) $tail")
+    }
+    $st = Invoke-Native -Exe $script:Scoop -Arguments @('status') -TimeoutSec 180 -ReadOnly
+    Write-Log ((@($st.Out) | Select-Object -Last 12) -join "`n") 'DarkGray'
+}
+
+function Step-HermesSystemUpdate {
+    <# Hermes 갱신 + Desktop 재빌드. Desktop/게이트웨이/기타 세션을 먼저 종료하고,
+       Hermes 세션 내부 실행이면 게이트웨이는 건드리지 않는다(자가 종료 가드). #>
+    param([System.Collections.ArrayList]$Targets, [hashtable]$ExcludePids, [bool]$InsideHermes)
+    Write-Hdr 'UPDATE-3. Hermes Agent 갱신 + Desktop 재빌드'
     Refresh-Path
-    $hexe = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
-    if (-not (Test-Path $hexe)) { $hexe = 'hermes' }
-    $code = Invoke-Interactive -Exe $hexe -Arguments (Get-HermesArgs @('update'))
-    Add-Result 'hermes update' $(if ($code -eq 0) { 'OK' } else { 'WARN' }) "exit=$code"
-    if ($Desktop -ne 'none') {
-        $d = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('desktop', '--build-only') -TimeoutSec $script:Cfg.timeouts.desktopBuildSeconds)
-        Add-Result 'hermes desktop --build-only' $(if ($d.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($d.Code)"
+    $hexe = Get-HermesExe
+    if (-not $hexe) { Add-Result 'Hermes 갱신' 'SKIP' 'Hermes 미설치'; return }
+
+    $cands = @(Get-UpdateTargets -ExcludePids $ExcludePids)
+    $desk  = @($cands | Where-Object { $_.Kind -eq 'desktop' })
+    $gw    = @($cands | Where-Object { $_.Kind -eq 'gateway' })
+    $ses   = @($cands | Where-Object { $_.Kind -eq 'hermes' })
+
+    # 게이트웨이: 외부 실행이고 프로세스가 실제로 있을 때만 정지
+    if ($gw.Count -gt 0 -and -not $InsideHermes) {
+        if ($DryRun) {
+            Add-Result '게이트웨이 정지' 'OK' ('dry-run: 게이트웨이 정지 예정 (' + $gw.Count + ' 프로세스)')
+        }
+        else {
+            Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('gateway', 'stop')) -TimeoutSec 120 | Out-Null
+            $gone = $false; $aliveGw = @()
+            foreach ($i in 1..6) {
+                Start-Sleep -Seconds 2
+                $aliveGw = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+                             Where-Object { [string]$_.CommandLine -match 'hermes_cli\.main\s+gateway' -and -not $ExcludePids.ContainsKey([int]$_.ProcessId) })
+                if ($aliveGw.Count -eq 0) { $gone = $true; break }
+            }
+            if (-not $gone) {
+                foreach ($a in $aliveGw) { & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $a.ProcessId 2>&1 | Out-Null }
+                Start-Sleep -Seconds 2
+            }
+            Add-Result '게이트웨이 정지' $(if ($gone) { 'OK' } else { 'WARN' }) $(if ($gone) { '갱신 후 재시작됨' } else { 'force-kill 시도됨 - 수동 확인' })
+        }
+        foreach ($t in $gw) { $t.Stopped = $true; [void]$Targets.Add($t) }
     }
+    elseif ($gw.Count -gt 0) {
+        Add-Result '게이트웨이 정지' 'SKIP' 'Hermes 세션 내부 실행 - 게이트웨이 유지 (자가 종료 가드). 갱신 후 외부 셸에서 "hermes gateway restart" 실행 필요'
+    }
+
+    # Hermes Desktop 종료 (재빌드 전 파일 잠금 해제)
+    if ($desk.Count -gt 0) {
+        $dnames = (($desk | ForEach-Object { $_.ProcName }) | Select-Object -Unique) -join ', '
+        Write-Log ('  Hermes Desktop 종료 (' + $desk.Count + ' 프로세스): ' + $dnames) 'Yellow'
+        $alive = Stop-UpdateTargets -Targets $desk
+        foreach ($t in $desk) { $t.Stopped = $true; [void]$Targets.Add($t) }
+        Add-Result 'Desktop 종료' $(if (@($alive).Count -eq 0) { 'OK' } else { 'WARN' }) $(if (@($alive).Count -eq 0) { '재빌드 후 재실행됨' } else { '잔존: ' + (($alive | Select-Object -Unique) -join ', ') })
+    }
+    # 기타 Hermes 인터랙티브 세션 (종료만, 재실행 안 함)
+    if ($ses.Count -gt 0) {
+        Write-Log ('  기타 Hermes 세션 ' + $ses.Count + ' 프로세스 종료 (재실행 대상 아님)') 'Yellow'
+        [void](Stop-UpdateTargets -Targets $ses)
+        foreach ($t in $ses) { $t.Stopped = $true; [void]$Targets.Add($t) }
+        Add-Result '기타 Hermes 세션 종료' 'WARN' ([string]$ses.Count + ' 개 종료 - 인터랙티브 세션은 자동 재실행하지 않음')
+    }
+
+    # Hermes 갱신 (진행 상황은 콘솔에 노출)
+    $code = Invoke-Interactive -Exe $hexe -Arguments (Get-HermesArgs @('update'))
+    Add-Result 'hermes update' $(if ($code -eq 0) { 'OK' } else { 'WARN' }) ("exit=$code")
+
+    # Desktop 셸 재빌드 (hermes update 는 Desktop 을 재빌드하지 않는다 - 필수)
+    if ($Desktop -ne 'none') {
+        $d = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('desktop', '--build-only')) -TimeoutSec $script:Cfg.timeouts.desktopBuildSeconds
+        if ($d.TimedOut) { Add-Result 'hermes desktop --build-only' 'FAIL' '타임아웃' }
+        elseif ($d.Code -ne 0) {
+            $tail = (((@($d.Out) + @($d.Err)) | Where-Object { $_ } | Select-Object -Last 3) -join ' | ')
+            Add-Result 'hermes desktop --build-only' 'WARN' ("exit=$($d.Code) $tail")
+        }
+        else { Add-Result 'hermes desktop --build-only' 'OK' '재빌드 완료' }
+    }
+}
+
+function Run-SystemUpdate {
+    <# 전체 시스템 업데이트: winget -> scoop(본체/버킷/앱) -> hermes(+Desktop 재빌드) ->
+       팀 구성 재적용(프로바이더/이미지/스킬) -> 업데이트 전 실행 중이던 프로그램 재실행.
+       'update' 모드와 동일한 루틴('systemupdate' 는 명시 별칭). #>
+    Write-Hdr '전체 시스템 업데이트 (winget -> scoop -> Hermes -> 팀 구성 재적용 -> 재실행)'
+    $wingetOn = $true; $scoopOn = $true; $hermesOn = $true; $restartOn = $true
+    if ($script:Cfg.PSObject.Properties['systemUpdate']) {
+        $su = $script:Cfg.systemUpdate
+        if ($su.PSObject.Properties['winget']) { $wingetOn = [bool]$su.winget }
+        if ($su.PSObject.Properties['scoop']) { $scoopOn = [bool]$su.scoop }
+        if ($su.PSObject.Properties['hermes']) { $hermesOn = [bool]$su.hermes }
+        if ($su.PSObject.Properties['restartRunning']) { $restartOn = [bool]$su.restartRunning }
+    }
+    $ctx = Get-SessionContext
+    if ($ctx.InsideHermes) {
+        Add-Result '자가 종료 가드' 'WARN' 'Hermes 세션 내부에서 실행 중 - 게이트웨이/조상 프로세스는 종료하지 않음. 완전한 갱신은 외부 터미널에서 Update-Hermes.bat 실행 권장'
+    }
+    $targets = New-Object System.Collections.ArrayList
+    if ($wingetOn) { Step-WingetUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }
+    if ($scoopOn) { Step-ScoopSystemUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }
+    if ($hermesOn) { Step-HermesSystemUpdate -Targets $targets -ExcludePids $ctx.ExcludePids -InsideHermes $ctx.InsideHermes }
+    # 팀 구성 수렴 (프로바이더 + 이미지 생성/편집 + 스킬)
     Step-Provider
+    Step-ImageGen
+    Step-Skills
+    if ($restartOn) { Restart-UpdateTargets -Targets $targets -HermesExe (Get-HermesExe) }
 }
 
 function Run-Check {
@@ -702,6 +1106,17 @@ function Run-Check {
         Add-Result 'model 구성' 'OK' ((@($g.Out) | ForEach-Object { $_.Trim() }) -join ' ')
         $net = Test-ProviderGateway -Pv $pv
         Add-Result '게이트웨이' $(if ($net.Ok -and $net.HasModel) { 'OK' } elseif ($net.Ok) { 'WARN' } else { 'FAIL' }) ($net.Url + ' -> ' + $net.Detail)
+
+        # 이미지 생성/편집 구성 점검 (읽기 전용)
+        $ig = $null
+        if ($script:Cfg.PSObject.Properties['imageGen']) { $ig = $script:Cfg.imageGen }
+        if ($ig -and $ig.enabled) {
+            $g2 = Invoke-Native -Exe $hchk -Arguments (Get-HermesArgs @('config', 'get', 'image_gen.provider')) -ReadOnly -TimeoutSec 120
+            $got2 = ([string](@($g2.Out) | Select-Object -First 1)).Trim()
+            Add-Result 'image_gen 구성' $(if ($got2 -eq [string]$ig.provider) { 'OK' } else { 'WARN' }) $(if ($got2) { $got2 } else { '미설정' })
+        }
+        $pdir = Join-Path $env:LOCALAPPDATA 'hermes\plugins\image_gen'
+        Add-Result '이미지 플러그인' $(if (Test-Path -LiteralPath $pdir) { 'OK' } else { 'WARN' }) $pdir
     }
 
     $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS Corp' -Directory -ErrorAction SilentlyContinue
@@ -738,17 +1153,19 @@ try {
         exit 2
     }
     $script:Cfg = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    $title = "Hermes Team Setup v1.0 | 모드=$Mode | 프로파일=$SetupProfile | Desktop=$Desktop | 채널=$Channel"
+    $title = "Hermes Team Setup v1.1 | 모드=$Mode | 프로파일=$SetupProfile | Desktop=$Desktop | 채널=$Channel"
     if ($DryRun) { $title += ' | DRY-RUN(변경 없음)' }
     Write-Hdr $title
     Write-Log "설정: $ConfigFile" 'Gray'
     Write-Log "로그: $script:LogFile" 'Gray'
 
     switch ($Mode) {
-        'install'  { Run-Install }
-        'update'   { Run-Update }
-        'provider' { Step-Provider }
-        'check'   { Run-Check }
+        'install'      { Run-Install }
+        'update'       { Run-SystemUpdate }
+        'systemupdate' { Run-SystemUpdate }
+        'provider'     { Step-Provider }
+        'imagegen'     { Step-ImageGen; Step-Skills }
+        'check'        { Run-Check }
     }
     Show-Summary
 }

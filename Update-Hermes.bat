@@ -1,10 +1,13 @@
 @echo off
 setlocal
 rem ------------------------------------------------------------------
-rem  Hermes Team Setup - update (double-click)
-rem  Order matters: scoop update -> scoop update --all -> hermes update
-rem  -> hermes desktop --build-only  (hermes update does NOT rebuild Desktop)
-rem  Close running Hermes Desktop / scoop apps before running.
+rem  Hermes Team Setup - FULL SYSTEM UPDATE (double-click)
+rem  Order: winget upgrade -> scoop (itself/buckets/apps) -> hermes update
+rem  -> hermes desktop --build-only -> re-apply team config (provider/image/skills)
+rem  -> relaunch programs that were closed for the update
+rem  Running update targets are closed gracefully and relaunched automatically.
+rem  Self-kill guard: when launched from inside a Hermes session the gateway is
+rem  NOT touched - run from an external terminal for full automation.
 rem ------------------------------------------------------------------
 set "DESKTOP=source"
 

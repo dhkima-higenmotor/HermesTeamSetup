@@ -1,7 +1,8 @@
 # Hermes Agent 팀 배포용 설치 스크립트 (Windows 10/11)
 
-한 번 실행하면 **Scoop → 개발 도구체인 → Hermes Agent → Hermes Desktop** 순서로 설치하고,
-결과를 로그/요약 테이블로 남깁니다. 재실행해도 안전합니다(멱등).
+한 번 실행하면 **Scoop → 개발 도구체인 → Hermes Agent → 팀 표준 구성(LLM/이미지/스킬) → Hermes Desktop**
+순서로 설치하고, 결과를 로그/요약 테이블로 남깁니다. 재실행해도 안전합니다(멱등).
+이 폴더는 **git 프로젝트**입니다(변경 이력 = 팀 표준 변경 이력).
 
 ## 파일 구성
 
@@ -9,16 +10,32 @@
 |---|---|
 | `Install-Hermes.bat` | 더블클릭 설치 (기본: standard + Desktop 소스 빌드 + Portal 로그인 + Gateway 등록) |
 | `Check-Hermes.bat` | 더블클릭 상태 점검 (**읽기 전용**, 아무것도 변경하지 않음) |
-| `Update-Hermes.bat` | 더블클릭 갱신 (scoop → hermes → desktop 순서 보장) |
+| `Update-Hermes.bat` | 더블클릭 **전체 시스템 업데이트** (winget → scoop → hermes → desktop → 재실행) |
 | `Setup-Hermes.ps1` | 실제 엔진 (PowerShell 5.1 이상) |
-| `hermes-setup.json` | 설치할 앱 목록·버킷·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
+| `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
+| `plugins/image_gen/qwen-local/` | 팀 표준 이미지 생성/편집 플러그인 번들 (배포 대상: `%LOCALAPPDATA%\hermes\plugins\`) |
+| `skills/` | 팀 표준 Hermes 스킬 번들 (배포 대상: `%LOCALAPPDATA%\hermes\skills\`) |
+
+## git 사용법
+
+이 공유 폴더가 원본 저장소입니다.
+
+```
+git clone "\\hmcwfs01\기술연구소$\58-3 기구팀 공유폴더\HermesTeamSetup" HermesTeamSetup
+```
+
+- 공유 폴더에서 직접 git 작업할 때, UNC(네트워크) 경로는 git이 "dubious ownership"으로 거절할 수
+  있습니다. 이 경우 각 PC에서 1회 예외 등록:
+  `git config --global --add safe.directory "%(prefix)///hmcwfs01/기술연구소$/58-3 기구팀 공유폴더/HermesTeamSetup"`
+- 줄끝 규칙은 `.gitattributes` 가 관리합니다: `.bat/.ps1/.psm1` = CRLF, `.json/.md/.py/.yaml` = LF.
+  PowerShell 5.1 호환을 위해 `Setup-Hermes.ps1` 은 **UTF-8 BOM + CRLF** 를 유지해야 합니다.
 
 ## 사용법
 
 ### 1) 팀원 PC (가장 간단)
 세 파일을 공유 폴더/USB 에 두고 `Install-Hermes.bat` 을 더블클릭합니다.
 - 관리자 권한 불필요 (현재 사용자에 설치)
-- 진행 중 브라우저 OAuth( Portal 로그인) 창이 열리면 사내 계정으로 로그인
+- 진행 중 브라우저 OAuth(Portal 로그인) 창이 열리면 사내 계정으로 로그인
 
 ### 2) PowerShell 로 옵션 지정
 ```powershell
@@ -34,9 +51,10 @@
 # 관리용 최소 구성 (GUI 도구 제외)
 .\Setup-Hermes.ps1 -SetupProfile minimal -Desktop none
 
-# 상태 점검 / 갱신
+# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성만
 .\Setup-Hermes.ps1 -Mode check
-.\Setup-Hermes.ps1 -Mode update
+.\Setup-Hermes.ps1 -Mode update          # = -Mode systemupdate (전체 시스템 업데이트)
+.\Setup-Hermes.ps1 -Mode imagegen        # 이미지 생성/편집 구성만 (재)적용
 ```
 
 ### 3) 무인 설치 (RMM/SCCM 등)
@@ -67,6 +85,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File \\server\share\Setup-Hermes.
 → `%LOCALAPPDATA%\hermes` 에 런타임(Python 3.14 / Node / ripgrep / FFmpeg / Chromium)까지 자가 완결 설치,
 User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `hermes update` 합니다.
 
+**팀 표준 이미지 생성/편집 (qwen-local)**
+- masta(10.124.1.64:8189)의 ComfyUI qwen-image 서비스 (`qwen-image-2.1-turbo`, OpenAI 호환 `/v1`, 키 불필요)
+- 프로젝트의 `plugins/image_gen/qwen-local` 번들이 `%LOCALAPPDATA%\hermes\plugins\` 에 배포되고
+  `hermes plugins enable image_gen/qwen-local` 로 활성화됩니다 (멱등, 신규 PC에서도 비대화면).
+- `image_gen.provider` / `image_gen.model` / `image_gen.qwen-local.base_url` / `image_gen.qwen-local.model`
+  config 기록 + 반영 확인.
+- 생성: JSON 4키 `{model,prompt,size,n}` (`/images/generations`), 편집: multipart `/images/edits` + image 파일 파트.
+
+**팀 표준 스킬**
+- 프로젝트 `skills/` 이하가 `%LOCALAPPDATA%\hermes\skills\` 에 내용 해시 비교로 멱등 배포됩니다
+  (현재: `team-windows-system-update`).
+
 **Hermes Desktop**
 - `-Desktop source` : `hermes desktop --build-only` 로 빌드 + 시작메뉴/바탕화면 바로가기 생성
 - `-Desktop msix` : 공식 설치 페이지를 열어줌 (Win11 22H2+ 서명 패키지, 자동갱신은 앱 내부)
@@ -83,7 +113,7 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
   "enabled": true,
   "name": "hmcwmasta",
   "baseUrl": "http://10.124.1.64:6006/v1",
-  "model": "qwen3.8-flash-next-iq3_s",
+  "model": "masta_model",
   "apiMode": "chat_completions",
   "apiKey": "",
   "registerCustomProvider": true
@@ -92,8 +122,8 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 
 | 대상 | 값 |
 |---|---|
-| 게이트웨이 | `http://10.124.1.64:6006/v1` (HMCWMASTA / Strata, OpenAI 호환) |
-| 모델 | `qwen3.8-flash-next-iq3_s` (262K 컨텍스트, 텍스트+이미지 입력) |
+| 게이트웨이 | `http://10.124.1.64:6006/v1` (HMCWMASTA, OpenAI 호환) |
+| 모델 | `masta_model` (512K 컨텍스트, 텍스트+이미지 입력 — 현재 basalt/amperite 엔진) |
 | API 키 | 불필요 (사내망 열림 게이트웨이) — 다른 서버로 바꿀 때만 `apiKey` 채우면 등록 JSON에 포함됩니다 |
 
 이 단계가 하는 일과 안전장치:
@@ -108,6 +138,32 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 .\Setup-Hermes.ps1 -Mode provider -SkipProviderCheck
 .\Setup-Hermes.ps1 -Mode provider -HermesProfile testprov   # 격리 프로필에서 테스트(실설정 무영향)
 ```
+
+## 전체 시스템 업데이트 (`-Mode update` / `Update-Hermes.bat`)
+
+**winget → scoop(본체/버킷/앱) → hermes update → hermes desktop --build-only →
+팀 구성 재적용(프로바이더/이미지/스킬) → (업데이트 전 실행 중이던 프로그램 재실행)** 순서로 수행합니다.
+
+**지능형 프로세스 처리**
+- Scoop 앱: `scoop\apps\<앱>\current\` 경로에서 실행 중인 프로세스를 먼저 우아 종료
+  (`CloseMainWindow` → 4초 대기 → 강제 종료)하고 갱신 후 재실행합니다.
+  "still running" 오류를 사전에 방지합니다.
+- Hermes Desktop(`Hermes.exe`): 갱신/재빌드 전 종료, 완료 후 재실행 (Electron 다중 프로세스는
+  실행 파일당 1회 재실행).
+- Gateway(`python -m hermes_cli.main gateway run`): 게이트웨이 정지(`hermes gateway stop`) → 갱신 →
+  게이트웨이 시작(`hermes gateway start`)(스케줄 작업 `Hermes_Gateway`) 또는 백그라운드 재실행(`hermes gateway run`).
+- winget: 업그레이드 목록의 이름과 일치하는 앱(설치 루트 `%LOCALAPPDATA%\Programs`, `Program Files*`,
+  실행 파일 이름 단어 경계 매칭, 3자 이상)을 종료 후 업그레이드 — 휴리스틱이므로 누락/과잉 매칭이
+  가능하고, 잔여 실패는 결과 테이블에 보고됩니다.
+
+**자가 종료 가드**
+- 스크립트 자신의 조상 프로세스 체인(`Win32_Process.ParentProcessId`)은 **어떤 경우에도 종료하지 않습니다**.
+- Hermes 세션(에이전트 터미널/Desktop 대화) 안에서 실행하면 게이트웨이는 건드리지 않고 SKIP/WARN
+  보고합니다. 파일 갱신 자체는 수행되며(실행 중 세션은 재시작 전까지 구 코드 유지), 완전한 자동
+  갱신을 원하면 Hermes 세션 밖(외부 터미널, 더블클릭)에서 실행하세요.
+
+**토글** (`hermes-setup.json` > `systemUpdate`): `winget` / `scoop` / `hermes` 세그먼트,
+`restartRunning`(재실행queue), `wingetTimeoutSeconds`(기본 3600).
 
 ## SolidWorks
 
@@ -128,15 +184,20 @@ Scoop 에는 SolidWorks 매니페스트가 **없습니다**(검증 완료). 본�
 
 ## 고장 진단
 
-- 로그: `%LOCALAPPDATA%\HermesTeamSetup\logs\setup-<모드>-<타임스탬프>.log`
+- 로그: `%LOCALAPPDATA%\HermesTeamSetup\logs\<모드>-<타임스탬프>.log` (UTF-8 — 콘솔 cp949 대신 로그를 읽으세요)
 - Hermes 설치 실패: `%LOCALAPPDATA%\hermes\logs\install.log`
 - `scoop install` 이 한 앱에서 몇 분째 무응답 → aria2 정지. 스크립트가 900초에 강제 종료하고 FAIL 로 기록합니다.
   재실행하면 해당 앱부터 이어 설치됩니다.
-- Scoop 앱 갱신이 "still running" 으로 막히면 그 앱(또는 자동시작 항목)이 실행 중이라는 뜻입니다. 종료 후 재실행.
-- Desktop 이 낡은 UI 를 보면: `hermes desktop --build-only` (또는 `-Mode update`)
+- Scoop 앱 갱신이 "still running" 으로 막히면 그 앱(또는 자동시작 항목)이 실행 중이라는 뜻입니다.
+  전체 업데이트 루틴은 이 프로세스를 먼저 종료하므로 `-Mode update` 를 사용하세요.
+- winget 패키지 업그레이드 실패: 시스템 와이드 설치본은 관리자 권한이 필요할 수 있습니다.
+  해당 패키지만 관리자로 재실행하세요.
+- Desktop 이 낡은 UI 를 보면: `hermes desktop --build-only` (또는 `-Mode update` —
+  `hermes update` 는 Desktop 을 재빌드하지 않습니다).
 
 ## 참고 (중요)
 
 Hermes Agent 는 Scoop/pip/brew 로 배포되지 않으며 공식 지원 대상도 아닙니다.
 이 스크립트는 그 제약을 전제로 "도구체인은 Scoop, Hermes 는 공식 설치 스크립트" 로 계층을 분리한 구성입니다.
-업데이트 책임도 동일하게 분리됩니다 — Scoop 앱은 `scoop update`, Hermes 는 `hermes update`.
+업데이트 책임도 동일하게 분리됩니다 — winget/scoop 앱은 각 PackageManager 가, Hermes 는 `hermes update` 가,
+Desktop 셸은 `hermes desktop --build-only` 가 담당합니다. 전체 흐름은 `-Mode update` 하나가 캡슐화합니다.

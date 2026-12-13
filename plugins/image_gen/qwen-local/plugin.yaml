@@ -1,0 +1,5 @@
+name: qwen-local
+version: 1.0.0
+description: "qwen-local image backend — qwen-image-2.1-turbo text-to-image and multipart image editing through the OpenAI-compatible /v1/images endpoints of the ComfyUI service on the masta LAN box (http://10.124.1.64:8189/v1, no token required)."
+author: dhkima
+kind: backend
