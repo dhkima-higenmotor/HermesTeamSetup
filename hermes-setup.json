@@ -55,6 +55,13 @@
     "_note": "팀 표준 이미지 생성/편집 백엔드 = masta(10.124.1.64:8189)의 ComfyUI qwen-image 서비스. OpenAI 호환 /v1 (이미지 생성: JSON 4키 {model,prompt,size,n}, 편집: multipart /images/edits + image 파일 파트), 키 불필요. 플러그인 소스는 프로젝트 plugins/image_gen/qwen-local 번들 -> %LOCALAPPDATA%/hermes/plugins/ 에 배포된 뒤 'hermes plugins enable image_gen/qwen-local' 로 활성화된다."
   },
 
+  "degeneracyGuard": {
+    "enabled": true,
+    "plugin": "degeneracy-guard",
+    "allowTools": "",
+    "_note": "소형 LLM 반복(퇴화) 루프 대응: 큐레이션 카탈로그 플러그인 degeneracy-guard 를 설치/활성화한다. 스트림 반복 감지·퇴화 출력 대체·루프 형태 도구 호출의 승인 게이트(무응답=거부, fail-closed)를 제공. allowTools 는 DEGENERACY_GUARD_ALLOW_TOOLS(쉼표 구분 도구명)로 설정되어 게이트웨이 재시작 후 적용. 끄려면 enabled=false."
+  },
+
   "systemUpdate": {
     "winget": true,
     "scoop": true,

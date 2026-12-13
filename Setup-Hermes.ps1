@@ -5,7 +5,7 @@
 .DESCRIPTION
     1) Scoop 설치/확인  2) 버킷·aria2 구성  3) 프로파일별 도구 설치
     4) Hermes Agent 공식 설치 스크립트로 설치  5) 팀 표준 LLM 프로바이더/모델 자동 구성
-    6) 팀 표준 이미지 생성/편집(qwen-local) 구성 + 플러그인/스킬 번들 배포
+    6) 팀 표준 이미지 생성/편집(qwen-local) 구성 + 플러그인/스킬 번들 배포 + 반복 루프 가드
     7) Desktop 빌드/바로가기  8) 선택: Portal 로그인, Gateway 상주 서비스, 백업, SolidWorks 감지
 
     ※ Hermes Agent는 Scoop 버킷에 존재하지 않으며 공식 지원 경로가 아닙니다(실측 확인).
@@ -26,11 +26,13 @@
 .EXAMPLE
     .\Setup-Hermes.ps1 -Mode imagegen     # 이미지 생성/편집 모델 구성만 (재)적용
 .EXAMPLE
+    .\Setup-Hermes.ps1 -Mode guards       # 반복 루프 가드(degeneracy-guard) 구성만 (재)적용
+.EXAMPLE
     .\Setup-Hermes.ps1 -DryRun            # 무엇을 실행할지 계획만 출력 (변경 없음)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('install', 'update', 'systemupdate', 'check', 'provider', 'imagegen')]
+    [ValidateSet('install', 'update', 'systemupdate', 'check', 'provider', 'imagegen', 'guards')]
     [string]$Mode = 'install',
 
     [ValidateSet('minimal', 'standard', 'cad')]
@@ -528,6 +530,75 @@ function Step-Skills {
     Add-Result '스킬 배포' 'OK' ([string]$names.Count + ' 개 스킬 (' + ($names -join ', ') + ') - 신규/변경 ' + $new + ', 동일 ' + $same)
 }
 
+function Step-DegeneracyGuard {
+    <# 팀 표준 반복 루프 가드(degeneracy-guard) 구성.
+       카탈로그 플러그인 설치 -> 활성화 -> 상태 검증(doctor + plugins.enabled) -> (선택) allowTools.
+       네트워크 실패는 WARN: 설치 플로우를 막지 않고 재실행 시 수렴한다. #>
+    Write-Hdr 'STEP 8e. 반복 루프 가드 구성 (hermes-setup.json > degeneracyGuard)'
+    $dg = $null
+    if ($script:Cfg.PSObject.Properties['degeneracyGuard']) { $dg = $script:Cfg.degeneracyGuard }
+    if (-not $dg -or -not $dg.enabled) { Add-Result '가드 구성' 'SKIP' 'degeneracyGuard.enabled = false 또는 섹션 없음'; return }
+    $hexe = Get-HermesExe
+    if (-not $hexe) { Add-Result '가드 구성' 'FAIL' 'hermes 실행 파일 없음'; return }
+    $name = [string]$dg.plugin
+    if (-not $name) { $name = 'degeneracy-guard' }
+    $manifest = Join-Path $env:LOCALAPPDATA ('hermes\plugins\' + $name + '\plugin.yaml')
+
+    # (1) 설치 상태 (디렉토리 상태로 판정)
+    if (Test-Path -LiteralPath $manifest) {
+        Add-Result ('플러그인 설치 ' + $name) 'SKIP' '이미 설치됨'
+    }
+    elseif ($DryRun) {
+        Add-Result ('플러그인 설치 ' + $name) 'OK' ('dry-run: hermes plugins install ' + $name + ' 예정')
+    }
+    else {
+        $r = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('plugins', 'install', $name)) -TimeoutSec 600
+        $txt = (((@($r.Out) + @($r.Err)) -join ' ') -replace '\s+', ' ').Trim()
+        if ($txt.Length -gt 300) { $txt = $txt.Substring(0, 300) }
+        Add-Result ('플러그인 설치 ' + $name) $(if (Test-Path -LiteralPath $manifest) { 'OK' } else { 'WARN' }) $(if ($txt) { $txt } else { "exit=$($r.Code)" })
+    }
+
+    # (2) 활성화 상태 (config get plugins.enabled 읽기 백)
+    $g = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('config', 'get', 'plugins.enabled')) -ReadOnly -TimeoutSec 120
+    $enabled = ((@($g.Out) -join "`n") -match ('(?m)^\s*-\s*' + [regex]::Escape($name) + '\s*$'))
+    if ($enabled) {
+        Add-Result ('플러그인 활성화 ' + $name) 'SKIP' 'plugins.enabled 에 이미 등록됨'
+    }
+    elseif ($DryRun) {
+        Add-Result ('플러그인 활성화 ' + $name) 'OK' ('dry-run: hermes plugins enable ' + $name + ' 예정')
+    }
+    else {
+        $e = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('plugins', 'enable', $name)) -TimeoutSec 180
+        $eTxt = (((@($e.Out) + @($e.Err)) -join ' ') -replace '\s+', ' ').Trim()
+        if ($eTxt.Length -gt 300) { $eTxt = $eTxt.Substring(0, 300) }
+        Add-Result ('플러그인 활성화 ' + $name) $(if ($e.Code -eq 0) { 'OK' } else { 'WARN' }) $(if ($eTxt) { $eTxt } else { "exit=$($e.Code)" })
+    }
+
+    # (3) 상태 검증: doctor(로드 계약) + plugins.enabled 반영 (DryRun 제외)
+    if (-not $DryRun) {
+        $d = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('plugins', 'doctor', $name)) -ReadOnly -TimeoutSec 300
+        $dTxt = (((@($d.Out) + @($d.Err)) -join ' ') -replace '\s+', ' ').Trim()
+        if ($dTxt.Length -gt 300) { $dTxt = $dTxt.Substring(0, 300) }
+        Add-Result '가드 플러그인 doctor' $(if ($dTxt -match 'OK') { 'OK' } else { 'WARN' }) $(if ($dTxt) { $dTxt } else { "exit=$($d.Code)" })
+        $g2 = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('config', 'get', 'plugins.enabled')) -ReadOnly -TimeoutSec 120
+        $reflected = ((@($g2.Out) -join "`n") -match ('(?m)^\s*-\s*' + [regex]::Escape($name) + '\s*$'))
+        Add-Result 'plugins.enabled 반영' $(if ($reflected) { 'OK' } else { 'WARN' }) $name
+    }
+
+    # (4) 선택: 예외 도구 허용 목록 (사용자 환경변수, 게이트웨이 재시작 후 적용)
+    $allow = [string]$dg.allowTools
+    if ($allow) {
+        if ($DryRun) {
+            Add-Result 'DEGENERACY_GUARD_ALLOW_TOOLS' 'OK' ('dry-run: 사용자 환경변수 설정 예정 -> ' + $allow)
+        }
+        else {
+            [Environment]::SetEnvironmentVariable('DEGENERACY_GUARD_ALLOW_TOOLS', $allow, 'User')
+            $got = [string][Environment]::GetEnvironmentVariable('DEGENERACY_GUARD_ALLOW_TOOLS', 'User')
+            Add-Result 'DEGENERACY_GUARD_ALLOW_TOOLS' $(if ($got -eq $allow) { 'OK' } else { 'FAIL' }) ($got + ' (게이트웨이 재시작 후 적용)')
+        }
+    }
+}
+
 function Get-ScoopCmd {
     $shim = Join-Path $env:USERPROFILE 'scoop\shims\scoop.cmd'
     if (Test-Path $shim) { return $shim }
@@ -863,7 +934,7 @@ function Run-Install {
     if (-not $SkipScoop) { Step-ExecPolicy; Step-Scoop; Step-ScoopConfig }
     if (-not $SkipApps -and -not $SkipScoop) { Step-ScoopApps; Step-ScoopVerify }
     Step-Tweaks
-    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-ImageGen; Step-Skills; Step-Desktop }
+    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-ImageGen; Step-Skills; Step-DegeneracyGuard; Step-Desktop }
     Step-Gateway
     Step-Portal
     Step-Backup
@@ -1065,10 +1136,11 @@ function Run-SystemUpdate {
     if ($wingetOn) { Step-WingetUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }
     if ($scoopOn) { Step-ScoopSystemUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }
     if ($hermesOn) { Step-HermesSystemUpdate -Targets $targets -ExcludePids $ctx.ExcludePids -InsideHermes $ctx.InsideHermes }
-    # 팀 구성 수렴 (프로바이더 + 이미지 생성/편집 + 스킬)
+    # 팀 구성 수렴 (프로바이더 + 이미지 생성/편집 + 스킬 + 반복 루프 가드)
     Step-Provider
     Step-ImageGen
     Step-Skills
+    Step-DegeneracyGuard
     if ($restartOn) { Restart-UpdateTargets -Targets $targets -HermesExe (Get-HermesExe) }
 }
 
@@ -1129,6 +1201,18 @@ function Run-Check {
         }
         $pdir = Join-Path $env:LOCALAPPDATA 'hermes\plugins\image_gen'
         Add-Result '이미지 플러그인' $(if (Test-Path -LiteralPath $pdir) { 'OK' } else { 'WARN' }) $pdir
+        # 반복 루프 가드 구성 점검 (읽기 전용)
+        $dg = $null
+        if ($script:Cfg.PSObject.Properties['degeneracyGuard']) { $dg = $script:Cfg.degeneracyGuard }
+        if ($dg -and $dg.enabled) {
+            $gn = [string]$dg.plugin
+            if (-not $gn) { $gn = 'degeneracy-guard' }
+            $gm = Join-Path $env:LOCALAPPDATA ('hermes\plugins\' + $gn + '\plugin.yaml')
+            Add-Result '가드 플러그인' $(if (Test-Path -LiteralPath $gm) { 'OK' } else { 'WARN' }) $(Join-Path $env:LOCALAPPDATA ('hermes\plugins\' + $gn))
+            $ge = Invoke-Native -Exe $hchk -Arguments (Get-HermesArgs @('config', 'get', 'plugins.enabled')) -ReadOnly -TimeoutSec 120
+            $geOn = ((@($ge.Out) -join "`n") -match ('(?m)^\s*-\s*' + [regex]::Escape($gn) + '\s*$'))
+            Add-Result '가드 활성화' $(if ($geOn) { 'OK' } else { 'WARN' }) $(if ($geOn) { $gn + ' in plugins.enabled' } else { 'plugins.enabled 미등록' })
+        }
     }
 
     $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS Corp' -Directory -ErrorAction SilentlyContinue
@@ -1177,6 +1261,7 @@ try {
         'systemupdate' { Run-SystemUpdate }
         'provider'     { Step-Provider }
         'imagegen'     { Step-ImageGen; Step-Skills }
+        'guards'       { Step-DegeneracyGuard }
         'check'        { Run-Check }
     }
     Show-Summary

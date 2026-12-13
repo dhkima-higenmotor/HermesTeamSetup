@@ -51,10 +51,11 @@ git clone "\\hmcwfs01\기술연구소$\58-3 기구팀 공유폴더\HermesTeamSet
 # 관리용 최소 구성 (GUI 도구 제외)
 .\Setup-Hermes.ps1 -SetupProfile minimal -Desktop none
 
-# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성만
+# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성 / 가드 구성
 .\Setup-Hermes.ps1 -Mode check
 .\Setup-Hermes.ps1 -Mode update          # = -Mode systemupdate (전체 시스템 업데이트)
 .\Setup-Hermes.ps1 -Mode imagegen        # 이미지 생성/편집 구성만 (재)적용
+.\Setup-Hermes.ps1 -Mode guards          # 반복 루프 가드(degeneracy-guard) 구성만 (재)적용
 ```
 
 ### 3) 무인 설치 (RMM/SCCM 등)
@@ -96,6 +97,15 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 **팀 표준 스킬**
 - 프로젝트 `skills/` 이하가 `%LOCALAPPDATA%\hermes\skills\` 에 내용 해시 비교로 멱등 배포됩니다
   (현재: `team-windows-system-update`).
+
+**팀 표준 반복 루프 가드 (degeneracy-guard)**
+- 소형/양자화 LLM 의 반복(퇴화) 루프 대응: 큐레이션 카탈로그 플러그인 `degeneracy-guard` 를
+  `hermes plugins install` (카탈로그 고정 SHA) 후 `hermes plugins enable` 로 활성화합니다 (멱등).
+- 스트리밍 반복 감지·인시던트 기록, 퇴화 출력을 안내문으로 대체, 루프 형태의 도구 호출을
+  승인 게이트로 보냅니다 (무응답/타임아웃 = 거부, fail-closed).
+- `hermes plugins doctor degeneracy-guard` 로 `OK ... 5 hook(s)` 확인.
+- 인시던트 기록: `%LOCALAPPDATA%\hermes\plugin-data\degeneracy-guard\incidents\`
+- 끄기: `hermes-setup.json` 의 `degeneracyGuard.enabled=false`.
 
 **Hermes Desktop**
 - `-Desktop source` : `hermes desktop --build-only` 로 빌드 + 시작메뉴/바탕화면 바로가기 생성
@@ -168,6 +178,24 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 
 **토글** (`hermes-setup.json` > `systemUpdate`): `winget` / `scoop` / `hermes` 세그먼트,
 `restartRunning`(재실행queue), `wingetTimeoutSeconds`(기본 3600).
+
+## 반복 루프 가드 (`-Mode guards`)
+
+소형/양자화 모델이 같은 문장을 무한 반복하는 퇴화(degeneracy) 루프에 대한 안전장치입니다.
+`hermes-setup.json` > `degeneracyGuard` 가 단일 소스이며, 설치 및 `-Mode update` 흐름에 자동 포함됩니다.
+
+| 항목 | 값 | 설명 |
+|---|---|---|
+| `enabled` | `true` | `false` 면 이 단계 전체를 건너뜀 |
+| `plugin` | `degeneracy-guard` | 카탈로그 플러그인 이름 |
+| `allowTools` | `""` | 쉼표 구분 도구명 (예: `terminal,execute_code`) — 설정 시 사용자 환경변수 `DEGENERACY_GUARD_ALLOW_TOOLS` 로 기록, 게이트웨이 재시작 후 적용 |
+
+- 동작 순서: (1) `hermes plugins install degeneracy-guard` (미설치 시) → (2) `hermes plugins enable degeneracy-guard`
+  → (3) `hermes plugins doctor` + `config get plugins.enabled` 읽기 백으로 검증.
+- 네트워크(GitHub) 차단 시: WARN 으로 남고 나머지 설치를 계속합니다. 네트워크가 되는 곳에서
+  재실행하면 수렴합니다.
+- 수동 확인: `hermes plugins doctor degeneracy-guard` → `OK ... 5 hook(s)`,
+  `hermes plugins list` 에서 `degeneracy-guard enabled` 확인.
 
 ## SolidWorks
 
