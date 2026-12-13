@@ -1,0 +1,15 @@
+# Normalize line endings on checkin/checkout.
+# Windows executables (bat/cmd/ps1) MUST stay CRLF; text stays LF in the repo.
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.json text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.zip binary
+*.png binary
+*.ico binary

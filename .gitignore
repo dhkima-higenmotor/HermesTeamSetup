@@ -1,0 +1,10 @@
+# Python bytecode (bundled plugins must stay clean)
+__pycache__/
+*.pyc
+
+# Local backups / transient files never belong in the team share
+*.bak
+*.tmp
+*~
+~$*
+*.zip

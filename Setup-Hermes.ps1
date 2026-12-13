@@ -1,0 +1,759 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Hermes Agent + Hermes Desktop 팀 배포용 설치/점검/갱신 스크립트 (Windows 10/11)
+.DESCRIPTION
+    1) Scoop 설치/확인  2) 버킷·aria2 구성  3) 프로파일별 도구 설치
+    4) Hermes Agent 공식 설치 스크립트로 설치  5) 팀 표준 LLM 프로바이더/모델 자동 구성
+    6) Desktop 빌드/바로가기  7) 선택: Portal 로그인, Gateway 상주 서비스, 백업, SolidWorks 감지
+
+    ※ Hermes Agent는 Scoop 버킷에 존재하지 않으며 공식 지원 경로가 아닙니다(실측 확인).
+      따라서 Scoop은 도구체인, Hermes는 공식 install.ps1 로 설치합니다.
+    ※ 재실행 가능한 멱등(Idempotent) 설계입니다. 이미 설치된 항목은 SKIP 됩니다.
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\Setup-Hermes.ps1
+.EXAMPLE
+    .\Setup-Hermes.ps1 -SetupProfile cad -Desktop source -Portal -Gateway
+.EXAMPLE
+    .\Setup-Hermes.ps1 -Mode provider      # 프로바이더/모델 구성만 (재)적용
+.EXAMPLE
+    .\Setup-Hermes.ps1 -Mode check        # 변경 없이 상태만 점검 (읽기 전용)
+.EXAMPLE
+    .\Setup-Hermes.ps1 -Mode update       # scoop + hermes + desktop 갱신
+.EXAMPLE
+    .\Setup-Hermes.ps1 -DryRun            # 무엇을 실행할지 계획만 출력 (변경 없음)
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('install', 'update', 'check', 'provider')]
+    [string]$Mode = 'install',
+
+    [ValidateSet('minimal', 'standard', 'cad')]
+    [string]$SetupProfile = 'standard',
+
+    [ValidateSet('source', 'msix', 'none')]
+    [string]$Desktop = 'source',
+
+    [ValidateSet('stable', 'main')]
+    [string]$Channel = 'stable',
+
+    [string]$ConfigFile = '',
+
+    [string[]]$ExtraApps = @(),
+
+    # SolidWorks MCP 저장소 URL(선택). 지정 시 clone + uv sync 까지 수행.
+    [string]$SwMcpRepo = '',
+
+    [switch]$SkipScoop,
+    [switch]$SkipApps,
+    [switch]$SkipHermes,
+    [switch]$Portal,        # 설치 후 'hermes setup --portal' 실행(대화형)
+    [switch]$Gateway,       # 'hermes gateway install' 상주 서비스 등록
+    [switch]$Backup,        # 설치 후 'hermes backup'
+    [switch]$Tweak,         # LongPaths/개발자모드 설정(관리자 필요 시 승격 안내)
+    # Hermes 프로필 격리 실행(모든 hermes 호출에 -p 적용). 팀 표준 구성 테스트/다중 프로파일용.
+    [string]$HermesProfile = '',
+    [switch]$SkipProviderCheck,   # 게이트웨이 실추론 검증 생략
+    [switch]$NonInteractive,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference    = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# ---------------------------------------------------------------- 경로/로그
+$script:StartedAt = Get-Date
+$script:LogDir    = Join-Path $env:LOCALAPPDATA 'HermesTeamSetup\logs'
+if (-not (Test-Path $script:LogDir)) { New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null }
+$script:LogFile   = Join-Path $script:LogDir ("setup-{0}-{1}.log" -f $Mode, ($script:StartedAt.ToString('yyyyMMdd-HHmmss')))
+$script:Results   = New-Object System.Collections.Generic.List[object]
+$script:HandledApps = @()
+$script:StepNo    = 0
+
+function Write-Log {
+    param([string]$Message, [string]$Color = 'Gray')
+    $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message
+    Write-Host $line -ForegroundColor $Color
+    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+}
+function Write-Hdr { param([string]$Text) Write-Log '' ; Write-Log ('=' * 68) 'Cyan'; Write-Log $Text 'Cyan'; Write-Log ('=' * 68) 'Cyan' }
+
+function Add-Result {
+    param([string]$Step, [string]$Status, [string]$Detail = '')
+    $d = ($Detail -replace '[\r\n\t]+', ' ').Trim()
+    if ([string]::IsNullOrWhiteSpace($d)) { $d = $(if ($Status -eq 'OK') { '정상' } else { '' }) }
+    if ($d.Length -gt 180) { $d = $d.Substring(0, 177) + '...' }
+    $script:Results.Add([pscustomobject]@{ Step = $Step; Status = $Status; Detail = $d })
+    $c = 'Gray'
+    switch ($Status) { 'OK' { $c = 'Green' } 'SKIP' { $c = 'DarkGray' } 'WARN' { $c = 'Yellow' } 'FAIL' { $c = 'Red' } }
+    Write-Log ("  -> {0,-4} {1} :: {2}" -f $Status, $Step, $d) $c
+}
+
+function Get-BashPath {
+    <# Hermes 의 terminal 도구가 쓰는 셸 = Git Bash. WSL 스텁(system32\bash.exe)이 PATH 를 선점할 수 있어
+       scoop/고정 경로를 우선 탐색한다. #>
+    $cands = @(
+        (Join-Path $env:USERPROFILE 'scoop\apps\git\current\bin\bash.exe'),
+        'C:\Program Files\Git\bin\bash.exe',
+        'C:\Program Files (x86)\Git\bin\bash.exe'
+    )
+    foreach ($c in $cands) { if (Test-Path $c) { return [pscustomobject]@{ Path = $c; Kind = 'Git Bash' } } }
+    $g = Get-Command bash -ErrorAction SilentlyContinue
+    if ($g) {
+        if ($g.Source -like '*\system32\bash.exe') { return [pscustomobject]@{ Path = $g.Source; Kind = 'WSL stub' } }
+        return [pscustomobject]@{ Path = $g.Source; Kind = 'PATH bash' }
+    }
+    return $null
+}
+
+# ---------------------------------------------------------------- 외부 명령 실행기
+function Invoke-Native {
+    <# 캡처 실행(기본) + 타임아웃. -ReadOnly 가 아니면 -DryRun 일 때 실행하지 않음. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [string[]]$Arguments = @(),
+        [int]$TimeoutSec = 300,
+        [switch]$ReadOnly
+    )
+    if ($DryRun -and -not $ReadOnly) {
+        Write-Log ("[DRY] {0} {1}" -f $Exe, ($Arguments -join ' ')) 'DarkCyan'
+        return [pscustomobject]@{ Code = 0; Out = @('[dry-run]'); Err = @(); TimedOut = $false }
+    }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf) -and -not (Get-Command $Exe -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]@{ Code = 9009; Out = @(); Err = @("실행 파일을 찾을 수 없음: $Exe"); TimedOut = $false }
+    }
+    $tag    = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $outF   = Join-Path $env:TEMP "hts-$tag.out"
+    $errF   = Join-Path $env:TEMP "hts-$tag.err"
+    # Start-Process 는 배열을 인용 없이 공백으로 이어붙인다 -> 공백 포함 인수를 직접 인용한다.
+    $argStr = (@($Arguments | ForEach-Object {
+                # 공백뿐 아니라 따옴표/JSON 문자까지 포함하면 인용한다 (JSON -Compress 는 공백이 없음)
+                if ([string]$_ -match '[\s"{}\[\]\,;|&<>]') { '"' + ([string]$_).Replace('"', '\"') + '"' } else { [string]$_ }
+            }) -join ' ')
+    try {
+        $p = Start-Process -FilePath $Exe -ArgumentList $argStr -NoNewWindow -PassThru `
+                           -RedirectStandardOutput $outF -RedirectStandardError $errF
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $p.Id 2>&1 | Out-Null
+            $code = 124; $timedOut = $true
+        }
+        else {
+            $p.WaitForExit() | Out-Null        # -PassThru 객체의 ExitCode 채움
+            $code = $p.ExitCode
+            if ($null -eq $code) { $code = 0 }
+            $timedOut = $false
+        }
+        $o = @(); $e = @()
+        if (Test-Path $outF) { $o = @(Get-Content -LiteralPath $outF -Encoding UTF8 -ErrorAction SilentlyContinue) }
+        if (Test-Path $errF) { $e = @(Get-Content -LiteralPath $errF  -Encoding UTF8 -ErrorAction SilentlyContinue) }
+        return [pscustomobject]@{ Code = $code; Out = $o; Err = $e; TimedOut = $timedOut }
+    }
+    catch {
+        return [pscustomobject]@{ Code = 9010; Out = @(); Err = @($_.Exception.Message); TimedOut = $false }
+    }
+    finally {
+        Remove-Item $outF, $errF -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-Interactive {
+    <# 현재 콘솔에서 대실행(사용자 프롬프트/진행 상황 노출) #>
+    param([Parameter(Mandatory = $true)][string]$Exe, [string[]]$Arguments = @())
+    if ($DryRun) { Write-Log ("[DRY] {0} {1}" -f $Exe, ($Arguments -join ' ')) 'DarkCyan'; return 0 }
+    Write-Log ("[실행] {0} {1}" -f $Exe, ($Arguments -join ' ')) 'DarkGray'
+    & $Exe @Arguments
+    return $LASTEXITCODE
+}
+
+function Refresh-Path {
+    $m = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $u = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = (@($m, $u) | Where-Object { $_ }) -join ';'
+    $shim = Join-Path $env:USERPROFILE 'scoop\shims'
+    if ((Test-Path $shim) -and ($env:Path -notlike "*$shim*")) { $env:Path = "$env:Path;$shim" }
+    $hbin = Join-Path $env:LOCALAPPDATA 'hermes\bin'
+    if ((Test-Path $hbin) -and ($env:Path -notlike "*$hbin*")) { $env:Path = "$env:Path;$hbin" }
+}
+
+function Get-HermesArgs {
+    <# -HermesProfile 지정 시 모든 hermes 호출 앞에 -p <profile> 를 붙인다. #>
+    param([string[]]$Arguments = @())
+    if ($HermesProfile) { return (@('-p', $HermesProfile) + @($Arguments)) }
+    return $Arguments
+}
+
+function Get-HermesExe {
+    if ($script:HermesExe) { return $script:HermesExe }
+    $hx = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+    if (Test-Path $hx) { $script:HermesExe = $hx; return $hx }
+    $g = Get-Command hermes -ErrorAction SilentlyContinue
+    if ($g) { $script:HermesExe = $g.Source; return $g.Source }
+    return $null
+}
+
+function Get-ProviderConfig {
+    <# 팀 표준 LLM 게이트웨이. 값은 hermes-setup.json 의 provider 섹션이 유일한 출처다. #>
+    $pv = $script:Cfg.provider
+    if (-not $pv) { return $null }
+    if (-not $pv.PSObject.Properties['enabled']) { return $null }
+    if (-not $pv.enabled) { return $null }
+    if (-not $pv.PSObject.Properties['apiMode']) { $pv | Add-Member -NotePropertyName apiMode -NotePropertyValue 'chat_completions' }
+    return $pv
+}
+
+function Get-ProviderModelsUrl {
+    param($Pv)
+    $u = [string]$Pv.baseUrl
+    while ($u.EndsWith('/')) { $u = $u.Substring(0, $u.Length - 1) }
+    return $u + '/models'
+}
+
+function Test-ProviderGateway {
+    param($Pv)
+    $url = Get-ProviderModelsUrl -Pv $Pv
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 10 -ErrorAction Stop
+        $found = ([string]$resp.Content).Contains([string]$Pv.model)
+        return [pscustomobject]@{ Ok = $true; Url = $url; HasModel = $found; Detail = 'HTTP ' + $resp.StatusCode }
+    }
+    catch {
+        return [pscustomobject]@{ Ok = $false; Url = $url; HasModel = $false; Detail = $_.Exception.Message }
+    }
+}
+
+function Step-Provider {
+    Write-Hdr 'STEP 8b. LLM 프로바이더/모델 자동 구성 (hermes-setup.json > provider)'
+    $pv = Get-ProviderConfig
+    if (-not $pv) { Add-Result '프로바이더 구성' 'SKIP' 'provider.enabled = false 또는 섹션 없음'; return }
+    if (-not (Get-HermesExe)) { Add-Result '프로바이더 구성' 'FAIL' 'hermes 실행 파일 없음'; return }
+
+    # (1) 도달성 확인 - 실패해도 구성은 쓴다(오프라인/VPN 에서 재실행하면 반영됨)
+    if (-not $DryRun) {
+        $net = Test-ProviderGateway -Pv $pv
+        if (-not $net.Ok) { Add-Result '게이트웨이 도달성' 'WARN' ($net.Url + ' -> ' + $net.Detail) }
+        elseif ($net.HasModel) { Add-Result '게이트웨이 도달성' 'OK' ($net.Url + ' -> ' + $net.Detail + ' / 모델 확인') }
+        else { Add-Result '게이트웨이 도달성' 'WARN' ($net.Url + ' -> 응답 목록에 모델 ' + $pv.model + ' 없음') }
+    }
+
+    # (2) model.* 반영
+    $sets = @(
+        @('model.base_url', $pv.baseUrl),
+        @('model.default', $pv.model),
+        @('model.provider', ('custom:' + $pv.name)),
+        @('model.api_mode', $pv.apiMode)
+    )
+    foreach ($s in $sets) {
+        $r = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('config', 'set', $s[0], [string]$s[1])) -TimeoutSec 120
+        Add-Result ('config set ' + $s[0]) $(if ($r.Code -eq 0) { 'OK' } else { 'FAIL' }) ([string]$s[1])
+    }
+
+    # (3) custom_providers 등록 - 기존 목록을 절대 덮어쓰지 않는다
+    if ($pv.registerCustomProvider) {
+        if ($DryRun) { Add-Result 'custom_providers' 'OK' ('dry-run: ' + $pv.name + ' 등록 예정'); return }
+        $cur = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('config', 'get', 'custom_providers')) -TimeoutSec 120 -ReadOnly
+        $txt = (@($cur.Out) -join ' ')
+        if ($txt -match ('- name: \S*' + [regex]::Escape([string]$pv.name))) {
+            Add-Result 'custom_providers' 'SKIP' ($pv.name + ' 이미 등록됨')
+        }
+        elseif ($txt -notmatch '- name:') {
+            $models = @{}
+            $models[[string]$pv.model] = @{}
+            $entry = [ordered]@{ name = $pv.name; base_url = $pv.baseUrl; models_discovered = $true; models = $models }
+            if ($pv.apiKey) { $entry['api_key'] = $pv.apiKey }
+            $json = (ConvertTo-Json @($entry) -Compress -Depth 8)
+            $r = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('config', 'set', 'custom_providers', $json)) -TimeoutSec 120
+            $back = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('config', 'get', 'custom_providers')) -TimeoutSec 120 -ReadOnly
+            $chkTxt = (@($back.Out) -join ' ')
+            if ($chkTxt -match ('- name: \S*' + [regex]::Escape([string]$pv.name))) {
+                Add-Result 'custom_providers' 'OK' ('신규 등록 확인: ' + $pv.name)
+            }
+            else {
+                Add-Result 'custom_providers' 'FAIL' ('쓰기 미확인(exit=' + $r.Code + ') - 수동: hermes config set custom_providers "' + $json + '"')
+            }
+        }
+        else {
+            Add-Result 'custom_providers' 'WARN' '기존 목록 있음(덮어쓰지 않음) - 수동 병합: hermes config get custom_providers'
+        }
+    }
+
+    # (4) 반영 확인
+    $g = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('config', 'get', 'model.provider')) -TimeoutSec 120 -ReadOnly
+    $got = ''
+    if (@($g.Out).Count -gt 0) { $got = [string](@($g.Out)[0]) }
+    $got = $got.Trim()
+    Add-Result 'model.provider 반영' $(if ($got -eq ('custom:' + $pv.name)) { 'OK' } else { 'FAIL' }) $(if ($got) { $got } else { '값 없음' })
+
+    # (5) 실추론 검증 (게이트웨이 경유 왕복 1회)
+    if ($SkipProviderCheck) { Add-Result '실추론 검증' 'SKIP' '-SkipProviderCheck'; return }
+    if ($DryRun) { Add-Result '실추론 검증' 'OK' 'dry-run: 생략'; return }
+    $t = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('chat', '-q', '한 단어로만 답해: OK')) -TimeoutSec 240 -ReadOnly
+    Add-Result '실추론 검증' $(if ($t.Code -eq 0) { 'OK' } else { 'WARN' }) ('exit=' + $t.Code)
+}
+
+function Get-ScoopCmd {
+    $shim = Join-Path $env:USERPROFILE 'scoop\shims\scoop.cmd'
+    if (Test-Path $shim) { return $shim }
+    $g = Get-Command scoop -ErrorAction SilentlyContinue
+    if ($g) { return $g.Source }
+    return $null
+}
+
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# ---------------------------------------------------------------- Scoop 헬퍼
+function Test-ScoopAppInstalled {
+    param([string]$Name)
+    $leaf = $Name.Split('/')[-1]
+    $cur  = Join-Path $env:USERPROFILE ("scoop\apps\{0}\current" -f $leaf)
+    Test-Path $cur
+}
+
+function Install-ScoopApp {
+    param([string]$Name, [int]$TimeoutSec = 900)
+    if ($script:HandledApps -notcontains $Name) { $script:HandledApps += $Name }
+    else { return }                      # 이미 이번 실행에서 처리/보고함
+    if (Test-ScoopAppInstalled $Name) {
+        Add-Result "scoop install $Name" 'SKIP' '이미 설치됨'
+        return
+    }
+    $r = Invoke-Native -Exe $script:Scoop -Arguments @('install', $Name) -TimeoutSec $TimeoutSec
+    if ($DryRun) { Add-Result "scoop install $Name" 'OK' 'dry-run: 설치 예정'; return }
+    if ($r.TimedOut) { Add-Result "scoop install $Name" 'FAIL' "타임아웃 ${TimeoutSec}s (aria2 정지 의심)"; return }
+    if (-not (Test-ScoopAppInstalled $Name)) {
+        $tail = (@($r.Out) + @($r.Err) | Select-Object -Last 3) -join ' | '
+        Add-Result "scoop install $Name" 'FAIL' "exit=$($r.Code) $tail"; return
+    }
+    if ($r.Code -ne 0) { Add-Result "scoop install $Name" 'WARN' "설치됨 (단 exit=$($r.Code))"; return }
+    Add-Result "scoop install $Name" 'OK' '설치 확인됨'
+}
+
+# ================================================================ 스텝 정의
+function Step-Preflight {
+    Write-Hdr 'STEP 1. 사전 점검'
+    $os   = [Environment]::OSVersion.Version
+    $bld  = $os.Build
+    Write-Log ("Windows build {0}.{1}.{2} / PowerShell {3} / 64bit={4}" -f $os.Major, $os.Minor, $bld, $PSVersionTable.PSVersion, [Environment]::Is64BitOperatingSystem)
+    if ($bld -lt 22621) { Add-Result 'OS 빌드' 'WARN' "22621 미만 - Desktop MSIX 경로 사용 불가(install.ps1/소스 빌드는 정상)" }
+    else { Add-Result 'OS 빌드' 'OK' "$bld (MSIX 경로 사용 가능)" }
+
+    if (-not [Environment]::Is64BitOperatingSystem) { Add-Result '아키텍처' 'FAIL' '64비트 Windows 필요'; return }
+    else { Add-Result '아키텍처' 'OK' 'x64/ARM64' }
+
+    if (Test-Admin) { Add-Result '권한' 'WARN' '관리자 셸 - Scoop은 -RunAsAdmin 으로 설치됩니다' }
+    else { Add-Result '권한' 'OK' '일반 사용자(권장)' }
+
+    $sys = Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) -ErrorAction SilentlyContinue
+    if ($sys -and $sys.Free -lt 15GB) { Add-Result '디스크 여유' 'WARN' ("{0:N1} GB - 부족할 수 있음" -f ($sys.Free / 1GB)) }
+    elseif ($sys) { Add-Result '디스크 여유' 'OK' ("{0:N0} GB" -f ($sys.Free / 1GB)) }
+
+    $dev = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+    if ($dev -eq 1) { Add-Result '개발자 모드' 'OK' 'ON' } else { Add-Result '개발자 모드' 'WARN' 'OFF - Scoop junction 실패 예방을 켜는 것을 권장' }
+    $lp = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -ErrorAction SilentlyContinue).LongPathsEnabled
+    if ($lp -eq 1) { Add-Result 'LongPaths' 'OK' '1' } else { Add-Result 'LongPaths' 'WARN' 'OFF - -Tweak 로 활성화 가능' }
+}
+
+function Step-ExecPolicy {
+    Write-Hdr 'STEP 2. 스크립트 실행 정책'
+    try {
+        Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force -ErrorAction Stop
+        Add-Result 'ExecutionPolicy' 'OK' 'CurrentUser = RemoteSigned'
+    }
+    catch {
+        Add-Result 'ExecutionPolicy' 'WARN' '변경 불가(GPO/보안 정책) - .bat 런처는 -ExecutionPolicy Bypass 로 동작하므로 설치 자체는 계속됩니다'
+        Write-Log '  수동 실행 시: powershell -NoProfile -ExecutionPolicy Bypass -File .\Setup-Hermes.ps1' 'DarkGray'
+    }
+}
+
+function Step-Scoop {
+    Write-Hdr 'STEP 3. Scoop 설치'
+    $script:Scoop = Get-ScoopCmd
+    if ($script:Scoop) {
+        $v = Invoke-Native -Exe $script:Scoop -Arguments @('--version') -ReadOnly
+        $m = @($v.Out) | Select-String -Pattern 'v\d+\.\d+(\.\d*)*' | Select-Object -First 1
+        Add-Result 'Scoop' 'SKIP' $(if ($m) { $m.ToString().Trim() } else { '설치됨(버전 미확인)' })
+        return
+    }
+    $url  = $script:Cfg.scoopInstaller
+    $tmp  = Join-Path $env:TEMP 'scoop-install.ps1'
+    $dl   = Invoke-Native -Exe 'powershell.exe' -Arguments @('-NoProfile', '-Command', "`$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '$url' -OutFile '$tmp'") -TimeoutSec 180
+    if ($dl.Code -ne 0) { Add-Result 'Scoop 설치자 다운로드' 'FAIL' ($dl.Err -join ' '); $script:Scoop = $null; return }
+    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmp)
+    if (Test-Admin) { $psArgs += '-RunAsAdmin' }
+    $r = Invoke-Native -Exe 'powershell.exe' -Arguments $psArgs -TimeoutSec 900
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    Refresh-Path
+    $script:Scoop = Get-ScoopCmd
+    if (-not $script:Scoop) { Add-Result 'Scoop 설치' 'FAIL' ( (@($r.Out) + @($r.Err)) -join ' | ' ); return }
+    Add-Result 'Scoop 설치' 'OK' $script:Scoop
+}
+
+function Step-ScoopConfig {
+    Write-Hdr 'STEP 4. Scoop 구성 (aria2 / 버킷)'
+    if (-not $script:Scoop) { Add-Result 'Scoop 구성' 'SKIP' 'Scoop 없음'; return }
+
+    Install-ScoopApp 'git'   -TimeoutSec $script:Cfg.timeouts.scoopAppSeconds
+    Install-ScoopApp 'aria2' -TimeoutSec $script:Cfg.timeouts.scoopAppSeconds
+
+    $a = $script:Cfg.aria2
+    $pairs = @(
+        @('aria2-retry-wait', $a.retryWait),
+        @('aria2-max-connection-per-server', $a.maxConnectionPerServer),
+        @('aria2-split', $a.split),
+        @('aria2-options', $a.options)
+    )
+    foreach ($kv in $pairs) {
+        Invoke-Native -Exe $script:Scoop -Arguments @('config', $kv[0], "$($kv[1])") -TimeoutSec 60 | Out-Null
+    }
+    Add-Result 'aria2 타임아웃 구성' 'OK' $a.options
+
+    foreach ($b in $script:Cfg.buckets) {
+        $p = Join-Path $env:USERPROFILE "scoop\buckets\$b\bucket"
+        if (Test-Path $p) { Add-Result "bucket $b" 'SKIP' '이미 추가됨'; continue }
+        $r = Invoke-Native -Exe $script:Scoop -Arguments @('bucket', 'add', $b) -TimeoutSec 300
+        if ($r.Code -eq 0) { Add-Result "bucket $b" 'OK' '' }
+        else { Add-Result "bucket $b" 'WARN' '추가 실패 - 해당 버킷 앱은 건너뜁니다' }
+    }
+}
+
+function Step-ScoopApps {
+    Write-Hdr "STEP 5. Scoop 도구 설치 (프로파일: $SetupProfile)"
+    if (-not $script:Scoop) { Add-Result 'Scoop 도구' 'SKIP' 'Scoop 없음'; return }
+
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $script:Cfg.profiles.core) { $list.Add($n) }
+    foreach ($n in $script:Cfg.profiles.minimal) { $list.Add($n) }
+    if ($SetupProfile -in @('standard', 'cad')) { foreach ($n in $script:Cfg.profiles.standard) { $list.Add($n) } }
+    if ($SetupProfile -eq 'cad') { foreach ($n in $script:Cfg.profiles.cad) { $list.Add($n) } }
+    foreach ($n in $ExtraApps) { $list.Add($n) }
+
+    $to = $script:Cfg.timeouts.scoopAppSeconds
+    foreach ($app in ($list | Select-Object -Unique)) { Install-ScoopApp $app -TimeoutSec $to }
+
+    # 코드 인텔리전스용 codegraph 는 버킷이 아니라 main 고정(있을 때만)
+    Refresh-Path
+}
+
+function Step-ScoopVerify {
+    Write-Hdr 'STEP 6. Scoop/셸 검증'
+    if (-not $script:Scoop) { Add-Result 'Scoop 검증' 'SKIP' ''; return }
+    $bash = Get-BashPath
+    if ($bash -and $bash.Kind -eq 'Git Bash') { Add-Result 'bash (Hermes 터미널 엔진)' 'OK' $bash.Path }
+    elseif ($bash) { Add-Result 'bash (Hermes 터미널 엔진)' 'WARN' ("{0} = {1} - Git Bash 가 PATH 앞에서 우선되게 하세요" -f $bash.Kind, $bash.Path) }
+    else { Add-Result 'bash (Hermes 터미널 엔진)' 'FAIL' 'bash 미발견 - scoop install git 필요' }
+
+    $chk = Invoke-Native -Exe $script:Scoop -Arguments @('checkup') -TimeoutSec 180 -ReadOnly
+    $warn = @($chk.Out) | Where-Object { $_ -match 'warn|missing|removed' } | Select-Object -First 4
+    if ($warn.Count -gt 0) { Add-Result 'scoop checkup' 'WARN' (($warn -join ' / ') -replace '\s+', ' ') }
+    else { Add-Result 'scoop checkup' 'OK' '이상 없음' }
+}
+
+function Step-Tweaks {
+    if (-not $Tweak) { return }
+    Write-Hdr 'STEP 6b. 시스템 설정 (-Tweak)'
+    if (-not (Test-Admin)) {
+        Add-Result 'LongPaths/개발자모드' 'WARN' '관리자 권한 필요 - 아래 명령을 관리자 PowerShell 에서 실행하세요'
+        Write-Log '  New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -Value 1 -PropertyType DWord -Force' 'Gray'
+        Write-Log '  설정 > 시스템 > 개발자 설정 > 개발자 모드 켜기' 'Gray'
+        return
+    }
+    New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -PropertyType DWord -Force | Out-Null
+    Add-Result 'LongPathsEnabled' 'OK' '1'
+}
+
+function Step-Hermes {
+    Write-Hdr 'STEP 7. Hermes Agent 설치/갱신'
+    Refresh-Path
+    $hexe = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+    $script:HermesExe = $null
+    if (Test-Path $hexe) { $script:HermesExe = $hexe }
+    else {
+        $g = Get-Command hermes -ErrorAction SilentlyContinue
+        if ($g) { $script:HermesExe = $g.Source }
+    }
+
+    if (-not $script:HermesExe) {
+        $url = $script:Cfg.hermesInstaller
+        $tmp = Join-Path $env:TEMP 'hermes-install.ps1'
+        $dl  = Invoke-Native -Exe 'powershell.exe' -Arguments @('-NoProfile', '-Command', "`$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '$url' -OutFile '$tmp'") -TimeoutSec 300
+        if ($dl.Code -ne 0) { Add-Result 'Hermes 설치자 다운로드' 'FAIL' ($dl.Err -join ' '); return }
+        $ia = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmp, '-NonInteractive', '-Channel', $Channel)
+        $r  = Invoke-Native -Exe 'powershell.exe' -Arguments $ia -TimeoutSec $script:Cfg.timeouts.hermesInstallerSeconds
+        if ($r.TimedOut) { Add-Result 'Hermes 설치' 'FAIL' "타임아웃 - 로그 확인: $script:LogFile"; return }
+        if ($r.Code -ne 0) {
+            Add-Result 'Hermes 설치' 'FAIL' ("exit={0} {1}" -f $r.Code, ((@($r.Out) + @($r.Err)) -join ' | '))
+            Write-Log '  참고: 설치 로그 = %LOCALAPPDATA%\hermes\logs\install.log' 'Yellow'
+            return
+        }
+        Add-Result 'Hermes 설치' 'OK' "채널 $Channel"
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        Add-Result 'Hermes 설치' 'SKIP' '이미 설치됨 -> 갱신 단계에서 처리'
+    }
+
+    Refresh-Path
+    if (-not $script:HermesExe) {
+        $hexe2 = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+        if (Test-Path $hexe2) { $script:HermesExe = $hexe2 }
+    }
+    if (-not $script:HermesExe) { Add-Result 'hermes 실행 파일' 'FAIL' '%LOCALAPPDATA%\hermes\bin\hermes.exe 미발견'; return }
+
+    $v = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('--version') -TimeoutSec 120 -ReadOnly)
+    $ver = (@($v.Out) | Select-Object -First 1)
+    Add-Result 'hermes --version' $(if ($v.Code -eq 0) { 'OK' } else { 'FAIL' }) $ver
+    $script:HermesVersion = (@($v.Out) -join ' ') -replace '\s+', ' '
+}
+
+function Step-HermesDoctor {
+    Write-Hdr 'STEP 8. Hermes 진단'
+    if (-not $script:HermesExe) { Add-Result 'Hermes 진단' 'SKIP' 'Hermes 없음'; return }
+    $d = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('doctor') -TimeoutSec $script:Cfg.timeouts.doctorSeconds -ReadOnly)
+    $bad = @($d.Out) + @($d.Err) | Where-Object { $_ -match 'FAIL|ERROR|알 수 없는|unknown toolset' } | Select-Object -First 5
+    if ($bad.Count -gt 0) { Add-Result 'hermes doctor' 'WARN' (($bad -join ' / ') -replace '\s+', ' ') }
+    else { Add-Result 'hermes doctor' 'OK' "exit=$($d.Code)" }
+
+    foreach ($k in $script:Cfg.hermesConfigSet.PSObject.Properties.Name) {
+        Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('config', 'set', $k, "$($script:Cfg.hermesConfigSet.$k)") -TimeoutSec 120 | Out-Null)
+        Add-Result "config set $k" 'OK' "$($script:Cfg.hermesConfigSet.$k)"
+    }
+}
+
+function Step-Desktop {
+    Write-Hdr "STEP 9. Hermes Desktop ($Desktop)"
+    if (-not $script:HermesExe) { Add-Result 'Desktop' 'SKIP' 'Hermes 없음'; return }
+    switch ($Desktop) {
+        'none' { Add-Result 'Desktop' 'SKIP' '-Desktop none'; return }
+        'msix' {
+            Add-Result 'Desktop MSIX' 'WARN' "설치 페이지를 엽니다(로그인/동의 필요): $($script:Cfg.desktopMsixPage)"
+            if (-not $DryRun) { Start-Process $script:Cfg.desktopMsixPage }
+            Write-Log '  Win11 22H2+ 필요. 설치 후 앱 내 Update 로 갱신(hermes update 와 별개).' 'Gray'
+            return
+        }
+    }
+    if ($DryRun) { Add-Result 'Desktop 빌드' 'OK' 'dry-run: hermes desktop --build-only 실행 예정'; return }
+    $r = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('desktop', '--build-only') -TimeoutSec $script:Cfg.timeouts.desktopBuildSeconds)
+    if ($r.TimedOut) { Add-Result 'Desktop 빌드' 'FAIL' '타임아웃'; return }
+    if ($r.Code -ne 0) { Add-Result 'Desktop 빌드' 'FAIL' ("exit={0} {1}" -f $r.Code, ((@($r.Out) + @($r.Err)) -join ' | ')); return }
+    Add-Result 'Desktop 빌드' 'OK' 'hermes desktop --build-only'
+
+    $exe = Join-Path $env:LOCALAPPDATA 'hermes\hermes-agent\apps\desktop\release\win-unpacked\Hermes.exe'
+    if (-not (Test-Path $exe)) { Add-Result 'Desktop 실행 파일' 'WARN' "미발견: $exe"; return }
+    Add-Result 'Desktop 실행 파일' 'OK' $exe
+
+    if ($DryRun) { Add-Result '바로가기 생성' 'SKIP' 'dry-run'; return }
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        $startDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+        foreach ($dst in @($startDir, ([Environment]::GetFolderPath('Desktop')))) {
+            $lnk = $sh.CreateShortcut((Join-Path $dst 'Hermes Desktop.lnk'))
+            $lnk.TargetPath = $exe
+            $lnk.WorkingDirectory = Split-Path $exe
+            $lnk.IconLocation = "$exe,0"
+            $lnk.Save()
+        }
+        Add-Result '바로가기 생성' 'OK' '시작 메뉴 + 바탕화면'
+    }
+    catch { Add-Result '바로가기 생성' 'WARN' $_.Exception.Message }
+}
+
+function Step-Gateway {
+    if (-not $Gateway) { return }
+    Write-Hdr 'STEP 10. Gateway 상주 서비스'
+    if (-not $script:HermesExe) { Add-Result 'Gateway' 'SKIP' ''; return }
+    if ($DryRun) { Add-Result 'hermes gateway install' 'OK' 'dry-run: 등록 예정'; return }
+    $r = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('gateway', 'install') -TimeoutSec 300)
+    Add-Result 'hermes gateway install' $(if ($r.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($r.Code)"
+    $s = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('gateway', 'status') -TimeoutSec 120 -ReadOnly)
+    Add-Result 'hermes gateway status' 'OK' ((@($s.Out) | Select-Object -First 2) -join ' / ')
+}
+
+function Step-Portal {
+    if (-not $Portal) { return }
+    Write-Hdr 'STEP 11. Nous Portal 로그인 (대화형)'
+    if (-not $script:HermesExe) { Add-Result 'Portal' 'SKIP' ''; return }
+    if ($NonInteractive) { Add-Result 'Portal' 'SKIP' '-NonInteractive'; return }
+    if ($DryRun) { Add-Result 'hermes setup --portal' 'OK' 'dry-run: 설치 후 실행 예정'; return }
+    Write-Log '  브라우저 OAuth 가 열립니다. 모델 + Tool Gateway 4종이 한 번에 등록됩니다.' 'Gray'
+    $code = Invoke-Interactive -Exe $script:HermesExe -Arguments (Get-HermesArgs @('setup', '--portal'))
+    Add-Result 'hermes setup --portal' $(if ($code -eq 0) { 'OK' } else { 'WARN' }) "exit=$code"
+}
+
+function Step-Backup {
+    if (-not $Backup) { return }
+    Write-Hdr 'STEP 12. 설정 백업'
+    if (-not $script:HermesExe) { Add-Result '백업' 'SKIP' ''; return }
+    if ($DryRun) { Add-Result 'hermes backup' 'OK' 'dry-run: 실행 예정'; return }
+    $r = Invoke-Native -Exe $script:HermesExe -Arguments (Get-HermesArgs @('backup') -TimeoutSec 600)
+    Add-Result 'hermes backup' $(if ($r.Code -eq 0) { 'OK' } else { 'WARN' }) ((@($r.Out) | Select-Object -Last 1))
+}
+
+function Step-SolidWorks {
+    Write-Hdr 'STEP 13. SolidWorks 연동 점검'
+    $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS Corp' -Directory -ErrorAction SilentlyContinue
+    if (-not $sw) { $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS' -Directory -ErrorAction SilentlyContinue }
+    if ($sw) {
+        Add-Result 'SolidWorks 감지' 'OK' (($sw | Select-Object -First 4 -ExpandProperty Name) -join ', ')
+        Write-Log '  Hermes 연동: ① COM(pywin32) 직접 제어  ② SolidWorks MCP 서버  ③ 매크로(.bas) 생성/실행' 'Gray'
+        Write-Log '  참고: SolidWorks 는 Scoop 배포 없음(공식 설치 관리자/3DEXPERIENCE 사용).' 'Gray'
+    }
+    else {
+        Add-Result 'SolidWorks 감지' 'WARN' '미설치 - CAD 프로파일 앱만 설치됨'
+    }
+
+    if ($SwMcpRepo) {
+        $dir = Join-Path $env:USERPROFILE 'solidworks-mcp'
+        if (-not (Test-Path $dir)) {
+            $g = Invoke-Native -Exe 'git.exe' -Arguments @('clone', $SwMcpRepo, $dir) -TimeoutSec 600
+            Add-Result 'SolidWorks MCP clone' $(if ($g.Code -eq 0) { 'OK' } else { 'FAIL' }) "exit=$($g.Code)"
+        } else { Add-Result 'SolidWorks MCP clone' 'SKIP' $dir }
+        $uv = Join-Path $env:USERPROFILE 'scoop\shims\uv.exe'
+        if (-not (Test-Path $uv)) { $uv = 'uv' }
+        $s = Invoke-Native -Exe $uv -Arguments @('sync', '--directory', $dir) -TimeoutSec 900
+        Add-Result 'uv sync' $(if ($s.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($s.Code)"
+        Write-Log '  MCP 등록(도구 이름은 저장소에 따라 다름 - 대화형 확인 후 등록):' 'Gray'
+        Write-Log "  hermes mcp add solidworks --command `"$dir\.venv\Scripts\python.exe`" --args -m <엔트리포인트>" 'Gray'
+        Write-Log '  ※ 커뮤니티 MCP 서버는 공식 미지원이며 SolidWorks COM API 래퍼입니다. 등록 전 hermes mcp test 로 검증하세요.' 'Yellow'
+    }
+}
+
+# ================================================================ 모드 구현
+function Run-Install {
+    Step-Preflight
+    if (-not $SkipScoop) { Step-ExecPolicy; Step-Scoop; Step-ScoopConfig }
+    if (-not $SkipApps -and -not $SkipScoop) { Step-ScoopApps; Step-ScoopVerify }
+    Step-Tweaks
+    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-Desktop }
+    Step-Gateway
+    Step-Portal
+    Step-Backup
+    Step-SolidWorks
+}
+
+function Run-Update {
+    Write-Hdr '갱신 모드 (Scoop -> Hermes -> Desktop 순서 필수)'
+    $script:Scoop = Get-ScoopCmd
+    if ($script:Scoop) {
+        $a = Invoke-Native -Exe $script:Scoop -Arguments @('update') -TimeoutSec 900
+        Add-Result 'scoop update (본체/버킷)' $(if ($a.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($a.Code)"
+        $b = Invoke-Native -Exe $script:Scoop -Arguments @('update', '--all') -TimeoutSec 2400
+        Add-Result 'scoop update --all (앱)' $(if ($b.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($b.Code)"
+        $st = Invoke-Native -Exe $script:Scoop -Arguments @('status') -TimeoutSec 180 -ReadOnly
+        Write-Log ((@($st.Out) | Select-Object -Last 12) -join "`n") 'DarkGray'
+    }
+    Refresh-Path
+    $hexe = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+    if (-not (Test-Path $hexe)) { $hexe = 'hermes' }
+    $code = Invoke-Interactive -Exe $hexe -Arguments (Get-HermesArgs @('update'))
+    Add-Result 'hermes update' $(if ($code -eq 0) { 'OK' } else { 'WARN' }) "exit=$code"
+    if ($Desktop -ne 'none') {
+        $d = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('desktop', '--build-only') -TimeoutSec $script:Cfg.timeouts.desktopBuildSeconds)
+        Add-Result 'hermes desktop --build-only' $(if ($d.Code -eq 0) { 'OK' } else { 'WARN' }) "exit=$($d.Code)"
+    }
+    Step-Provider
+}
+
+function Run-Check {
+    Write-Hdr '점검 모드 (읽기 전용)'
+    Step-Preflight
+    $script:Scoop = Get-ScoopCmd
+    if ($script:Scoop) {
+        $v = Invoke-Native -Exe $script:Scoop -Arguments @('--version') -ReadOnly
+        $m = @($v.Out) | Select-String -Pattern 'v\d+\.\d+(\.\d*)*' | Select-Object -First 1
+        Add-Result 'Scoop' 'OK' $(if ($m) { $m.ToString().Trim() } else { '버전 미확인' })
+        $bdirs = @(Get-ChildItem (Join-Path $env:USERPROFILE 'scoop\buckets') -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        Add-Result '버킷' $(if ($bdirs.Count -gt 0) { 'OK' } else { 'WARN' }) ($bdirs -join ', ')
+        $list = New-Object System.Collections.Generic.List[string]
+        foreach ($n in $script:Cfg.profiles.core + $script:Cfg.profiles.minimal) { $list.Add($n) }
+        if ($SetupProfile -in @('standard', 'cad')) { foreach ($n in $script:Cfg.profiles.standard) { $list.Add($n) } }
+        if ($SetupProfile -eq 'cad') { foreach ($n in $script:Cfg.profiles.cad) { $list.Add($n) } }
+        $miss = @($list | Where-Object { -not (Test-ScoopAppInstalled $_) })
+        if ($miss.Count -gt 0) { Add-Result '미설치 Scoop 앱' 'WARN' ($miss -join ', ') }
+        else { Add-Result 'Scoop 앱' 'OK' '프로파일 전체 설치됨' }
+    }
+    else { Add-Result 'Scoop' 'FAIL' '미설치' }
+
+    Refresh-Path
+    $bash = Get-BashPath
+    Add-Result 'bash' $(if ($bash -and $bash.Kind -eq 'Git Bash') { 'OK' } elseif ($bash) { 'WARN' } else { 'FAIL' }) $(if ($bash) { "$($bash.Kind): $($bash.Path)" } else { '없음' })
+
+    $hexe = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+    if (Test-Path $hexe) {
+        $v = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('--version') -ReadOnly)
+        Add-Result 'Hermes' 'OK' (((@($v.Out)) -join ' ') -replace '\s+', ' ')
+        $st = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('status') -ReadOnly -TimeoutSec 120)
+        Add-Result 'hermes status' 'OK' ((@($st.Out) | Select-Object -First 3) -join ' / ')
+        $mcp = Invoke-Native -Exe $hexe -Arguments (Get-HermesArgs @('mcp', 'list') -ReadOnly -TimeoutSec 120)
+        Add-Result 'hermes mcp list' 'OK' ((@($mcp.Out) | Select-Object -Skip 1 -First 4) -join ' | ')
+        $dsk = Join-Path $env:LOCALAPPDATA 'hermes\hermes-agent\apps\desktop\release\win-unpacked\Hermes.exe'
+        Add-Result 'Desktop 아티팩트' $(if (Test-Path $dsk) { 'OK' } else { 'WARN' }) $dsk
+        $gw = Get-ScheduledTask -TaskName 'Hermes_Gateway' -ErrorAction SilentlyContinue
+        Add-Result 'Gateway 작업' $(if ($gw) { 'OK' } else { 'WARN' }) $(if ($gw) { $gw.State } else { 'Hermes_Gateway 미등록' })
+    }
+    else { Add-Result 'Hermes' 'FAIL' '미설치' }
+
+    $pv = Get-ProviderConfig
+    $hchk = Get-HermesExe
+    if ($pv -and $hchk) {
+        $g = Invoke-Native -Exe $hchk -Arguments (Get-HermesArgs @('config', 'get', 'model')) -ReadOnly -TimeoutSec 120
+        Add-Result 'model 구성' 'OK' ((@($g.Out) | ForEach-Object { $_.Trim() }) -join ' ')
+        $net = Test-ProviderGateway -Pv $pv
+        Add-Result '게이트웨이' $(if ($net.Ok -and $net.HasModel) { 'OK' } elseif ($net.Ok) { 'WARN' } else { 'FAIL' }) ($net.Url + ' -> ' + $net.Detail)
+    }
+
+    $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS Corp' -Directory -ErrorAction SilentlyContinue
+    Add-Result 'SolidWorks' $(if ($sw) { 'OK' } else { 'WARN' }) $(if ($sw) { ($sw | Select-Object -First 3 -ExpandProperty Name) -join ', ' } else { '미설치' })
+}
+
+function Show-Summary {
+    Write-Hdr '결과 요약'
+    $tbl = ($script:Results | Format-Table -AutoSize | Out-String -Width 200)
+    Write-Host $tbl
+    Add-Content -LiteralPath $script:LogFile -Value $tbl -Encoding UTF8
+    $fail = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
+    $warn = @($script:Results | Where-Object { $_.Status -eq 'WARN' }).Count
+    $dur  = (Get-Date) - $script:StartedAt
+    Write-Log ("완료: FAIL {0} / WARN {1} / 소요 {2:N0}초" -f $fail, $warn, $dur.TotalSeconds) $(if ($fail -gt 0) { 'Red' } else { 'Green' })
+    Write-Log "로그: $script:LogFile" 'Gray'
+    if ($Mode -eq 'install' -and $fail -eq 0) {
+        Write-Log ''
+        Write-Log '다음 단계 (필수):' 'Cyan'
+        Write-Log '  1) 새 터미널 열기 -> hermes --version' 'Gray'
+        if (-not $Portal) { Write-Log '  2) hermes setup --portal     (모델 + Tool Gateway 로그인)' 'Gray' }
+        else { Write-Log '  2) hermes chat -q "안녕"     (실전 연결 확인)' 'Gray' }
+        Write-Log '  3) hermes doctor               (경고 0건 확인)' 'Gray'
+        Write-Log '  4) Desktop 바로가기 실행 -> 사이드바에 CLI 세션/푸터 모델 확인' 'Gray'
+    }
+    if ($fail -gt 0) { exit 1 } else { exit 0 }
+}
+
+# ================================================================ 진입점
+try {
+    if ([string]::IsNullOrWhiteSpace($ConfigFile)) { $ConfigFile = Join-Path $PSScriptRoot 'hermes-setup.json' }
+    if (-not (Test-Path $ConfigFile)) {
+        Write-Log "설정 파일 없음: $ConfigFile  (동일 폴더에 hermes-setup.json 필요)" 'Red'
+        exit 2
+    }
+    $script:Cfg = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $title = "Hermes Team Setup v1.0 | 모드=$Mode | 프로파일=$SetupProfile | Desktop=$Desktop | 채널=$Channel"
+    if ($DryRun) { $title += ' | DRY-RUN(변경 없음)' }
+    Write-Hdr $title
+    Write-Log "설정: $ConfigFile" 'Gray'
+    Write-Log "로그: $script:LogFile" 'Gray'
+
+    switch ($Mode) {
+        'install'  { Run-Install }
+        'update'   { Run-Update }
+        'provider' { Step-Provider }
+        'check'   { Run-Check }
+    }
+    Show-Summary
+}
+catch {
+    Write-Log "치명적 오류: $($_.Exception.Message)" 'Red'
+    Write-Log $_.ScriptStackTrace 'DarkGray'
+    exit 3
+}
