@@ -237,7 +237,10 @@ function Get-UpdateTargets {
         $exel = $exe.ToLower()
         $kind = $null
         if ($name -eq 'Hermes.exe' -and $exel.StartsWith($desktopRoot)) { $kind = 'desktop' }
-        elseif ($cmd -match 'hermes_cli\.main\s+gateway') { $kind = 'gateway' }
+        # 게이트웨이: 'hermes_cli.main ... gateway ...' (--profile 이름이 사이에 껴도 매칭된다)
+        # 실측 게이트웨이 명령행: python -m hermes_cli.main --profile default gateway run --quiet
+        elseif ($cmd -match 'hermes_cli\.main' -and $cmd -match '\bgateway\b') { $kind = 'gateway' }
+        elseif ($exel.StartsWith($hermesRoot) -and $name -match '^hermes' -and $cmd -match '\bgateway\b') { $kind = 'gateway' }  # 런처형 게이트웨이(hermes.exe gateway ...)
         elseif ($cmd -match 'hermes_cli\.main' -or ($exel.StartsWith($hermesRoot) -and $name -match '^hermes')) { $kind = 'hermes' }
         elseif ($exel.StartsWith($scoopRoot)) { $kind = 'scoop' }
         if ($kind) {
@@ -302,7 +305,7 @@ function Restart-UpdateTargets {
             foreach ($i in 1..8) {
                 Start-Sleep -Seconds 2
                 $up = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-                        Where-Object { [string]$_.CommandLine -match 'hermes_cli\.main\s+gateway' }).Count -gt 0
+                        Where-Object { $c = [string]$_.CommandLine; $c -match 'hermes_cli\.main' -and $c -match '\bgateway\b' }).Count -gt 0
                 if ($up) { break }
             }
             Add-Result '게이트웨이 재시작' $(if ($up) { 'OK' } else { 'WARN' }) $(if ($task) { 'hermes gateway start (스케줄 작업)' } else { '백그라운드 hermes gateway run' })
@@ -985,7 +988,7 @@ function Step-HermesSystemUpdate {
             foreach ($i in 1..6) {
                 Start-Sleep -Seconds 2
                 $aliveGw = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-                             Where-Object { [string]$_.CommandLine -match 'hermes_cli\.main\s+gateway' -and -not $ExcludePids.ContainsKey([int]$_.ProcessId) })
+                             Where-Object { $c = [string]$_.CommandLine; $c -match 'hermes_cli\.main' -and $c -match '\bgateway\b' -and -not $ExcludePids.ContainsKey([int]$_.ProcessId) })
                 if ($aliveGw.Count -eq 0) { $gone = $true; break }
             }
             if (-not $gone) {
@@ -1017,8 +1020,17 @@ function Step-HermesSystemUpdate {
     }
 
     # Hermes 갱신 (진행 상황은 콘솔에 노출)
-    $code = Invoke-Interactive -Exe $hexe -Arguments (Get-HermesArgs @('update'))
-    Add-Result 'hermes update' $(if ($code -eq 0) { 'OK' } else { 'WARN' }) ("exit=$code")
+    # 주의: hermes update 는 갱신 전 게이트웨이를 자체 정지한다("Stopping Windows gateway process(es)").
+    # Hermes 세션 내부(조상 체인)에서 실행하면 그 정지 캐스케이드가 이 스크립트 트리까지 종료시킨다
+    # (실측: 세션 내부 백그라운드 실행 exit -15, "previous update ... interrupted (last stage: snapshot)").
+    # 따라서 내부 실행에서는 건너뛰고, 외부 터미널에서 Update-Hermes.bat 로 완전 갱신을 수행한다.
+    if ($InsideHermes) {
+        Add-Result 'hermes update' 'SKIP' 'Hermes 세션 내부 - hermes update 의 게이트웨이 정지 캐스케이드가 스크립트 트리를 종료시킬 수 있음. 외부 터미널에서 Update-Hermes.bat 실행 필요'
+    }
+    else {
+        $code = Invoke-Interactive -Exe $hexe -Arguments (Get-HermesArgs @('update', '--yes'))
+        Add-Result 'hermes update' $(if ($code -eq 0) { 'OK' } else { 'WARN' }) ("exit=$code")
+    }
 
     # Desktop 셸 재빌드 (hermes update 는 Desktop 을 재빌드하지 않는다 - 필수)
     if ($Desktop -ne 'none') {
@@ -1047,7 +1059,7 @@ function Run-SystemUpdate {
     }
     $ctx = Get-SessionContext
     if ($ctx.InsideHermes) {
-        Add-Result '자가 종료 가드' 'WARN' 'Hermes 세션 내부에서 실행 중 - 게이트웨이/조상 프로세스는 종료하지 않음. 완전한 갱신은 외부 터미널에서 Update-Hermes.bat 실행 권장'
+        Add-Result '자가 종료 가드' 'WARN' 'Hermes 세션 내부에서 실행 중 - 게이트웨이/조상 프로세스는 종료하지 않고 hermes update 단계는 건너뛴다(게이트웨이 정지 캐스케이드 방지). 완전한 갱신은 외부 터미널에서 Update-Hermes.bat 실행 필요'
     }
     $targets = New-Object System.Collections.ArrayList
     if ($wingetOn) { Step-WingetUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }

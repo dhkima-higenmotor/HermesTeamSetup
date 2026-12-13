@@ -1,7 +1,7 @@
 ---
 name: team-windows-system-update
 description: "Use when updating winget/scoop/Hermes on a team Windows PC."
-version: 1.0.0
+version: 1.1.0
 author: Hermes
 license: MIT
 platforms: [windows]
@@ -36,7 +36,8 @@ the project folder is the double-click launcher.
 2. **scoop** — `scoop update` (Scoop itself + every bucket) then `scoop update --all`
    (every app), then a `scoop status` log tail.
 3. **Hermes** — `hermes update` then `hermes desktop --build-only` (REQUIRED:
-   `hermes update` does NOT rebuild the Desktop shell).
+   `hermes update` does NOT rebuild the Desktop shell). In-session runs skip
+   `hermes update` — see Self-kill guard.
 4. **Team config convergence** — re-applies the provider block (STEP 8b), the image
    generation/editing block (STEP 8c), and deploys the bundled team skills (STEP 8d).
 5. **Relaunch** — everything that was closed for the update is restarted at the end.
@@ -47,8 +48,12 @@ closes them gracefully (`CloseMainWindow` -> wait 4 s -> force kill), and record
 in a relaunch queue:
 - `scoop` — processes whose executable lives under `%USERPROFILE%\scoop\apps\<leaf>\current\`
 - `desktop` — `Hermes.exe` under `%LOCALAPPDATA%\hermes\hermes-agent\apps\desktop`
-- `gateway` — a process whose command line matches `hermes_cli.main gateway`
-  (on Windows this is `python.exe -m hermes_cli.main gateway run`)
+- `gateway` — a process whose command line contains both the `hermes_cli.main`
+  and `gateway` tokens (intervening args tolerated: the real command line is
+  `python.exe -m hermes_cli.main --profile default gateway run --quiet`;
+  launcher-form `hermes.exe gateway ...` is also detected). A strict
+  `hermes_cli.main\s+gateway` regex misses the `--profile` form and misclassifies
+  the gateway as an interactive session.
 - `hermes` — other `hermes_cli.main` sessions (interactive CLI chats: closed, NOT relaunched)
 - `winget` — best-effort heuristic: processes under `%LOCALAPPDATA%\Programs` or
   `Program Files*` whose executable name (>= 3 chars, word-boundary match) appears in the
@@ -67,10 +72,12 @@ stopping the gateway or Desktop would kill the script mid-run. The script walks 
 ancestor chain (`Win32_Process.ParentProcessId`), never kills any ancestor, and when the
 chain contains `Hermes.exe` / `hermes.exe` / `hermes_cli.main`:
 - does NOT stop or restart the gateway,
-- still performs the file-level update (the running session keeps the old code until a
-  restart),
-- reports that `hermes gateway restart` / a Desktop relaunch must happen from an
-  external shell.
+- SKIPS the `hermes update` step: `hermes update` stops the Windows gateway before
+  updating (to release file locks), and that shutdown cascades into killing the
+  updater's own process tree (observed: exit -15, "previous update ... interrupted
+  (last stage: snapshot)"). Desktop rebuild, team-config convergence, and the
+  relaunch queue still run,
+- reports that a full update must happen from an external shell.
 For a fully automated update, run it from an external terminal or double-click
 `Update-Hermes.bat` outside any Hermes session.
 
@@ -93,6 +100,18 @@ For a fully automated update, run it from an external terminal or double-click
   per-package failures — rerun those elevated.
 - Never run the updater from inside the gateway it would restart (self-kill); the
   ancestor guard prevents it, but prefer an external shell for full automation.
+- `hermes update` stops the Windows gateway before updating ("Stopping Windows gateway
+  process(es)"); the gateway exit cascades to every descendant process. An updater run
+  inside a Hermes session is a descendant of the gateway, so it dies mid-update
+  (observed: exit -15). In-session runs therefore skip `hermes update`; use
+  `Update-Hermes.bat` from an external terminal for the full cycle. External runs pass
+  `--yes` so prompts cannot block an unattended update.
+- Gateway detection must tolerate intervening arguments: the live gateway command line
+  is `python -m hermes_cli.main --profile default gateway run --quiet`. A strict
+  `hermes_cli.main\s+gateway` regex misses it, misclassifies the gateway as an
+  interactive session, and kills it without restart (observed: SIGKILL, "exited
+  UNCLEANLY"). Match the `hermes_cli.main` and `gateway` tokens separately (word
+  boundaries).
 - `hermes update` does not rebuild the Desktop; every update path ends with
   `hermes desktop --build-only`.
 - Git operations directly on the UNC share need a `safe.directory` exception for the

@@ -150,17 +150,21 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
   "still running" 오류를 사전에 방지합니다.
 - Hermes Desktop(`Hermes.exe`): 갱신/재빌드 전 종료, 완료 후 재실행 (Electron 다중 프로세스는
   실행 파일당 1회 재실행).
-- Gateway(`python -m hermes_cli.main gateway run`): 게이트웨이 정지(`hermes gateway stop`) → 갱신 →
-  게이트웨이 시작(`hermes gateway start`)(스케줄 작업 `Hermes_Gateway`) 또는 백그라운드 재실행(`hermes gateway run`).
+- Gateway(`python -m hermes_cli.main --profile default gateway run --quiet` — `hermes_cli.main` 과
+  `gateway` 토큰 단어 경계 매칭, 사이에 인자(`--profile` 등)가 껴도 감지; 런처형 `hermes.exe gateway ...`도 감지):
+  게이트웨이 정지(`hermes gateway stop`) → 갱신 → 게이트웨이 시작(`hermes gateway start`)(스케줄 작업
+  `Hermes_Gateway`) 또는 백그라운드 재실행(`hermes gateway run`).
 - winget: 업그레이드 목록의 이름과 일치하는 앱(설치 루트 `%LOCALAPPDATA%\Programs`, `Program Files*`,
   실행 파일 이름 단어 경계 매칭, 3자 이상)을 종료 후 업그레이드 — 휴리스틱이므로 누락/과잉 매칭이
   가능하고, 잔여 실패는 결과 테이블에 보고됩니다.
 
 **자가 종료 가드**
 - 스크립트 자신의 조상 프로세스 체인(`Win32_Process.ParentProcessId`)은 **어떤 경우에도 종료하지 않습니다**.
-- Hermes 세션(에이전트 터미널/Desktop 대화) 안에서 실행하면 게이트웨이는 건드리지 않고 SKIP/WARN
-  보고합니다. 파일 갱신 자체는 수행되며(실행 중 세션은 재시작 전까지 구 코드 유지), 완전한 자동
-  갱신을 원하면 Hermes 세션 밖(외부 터미널, 더블클릭)에서 실행하세요.
+- Hermes 세션(에이전트 터미널/Desktop 대화) 안에서 실행하면 게이트웨이는 건드리지 않고, **`hermes update`
+  단계를 건너뛴다**: `hermes update` 는 갱신 전 게이트웨이를 자체 정지하는데, 그 종료 캐스케이드가
+  스크립트 프로세스 트리까지 종료시킨다(실측: exit -15, 업데이트 중단). Desktop 재빌드/팀 구성 수렴/
+  재실행은 정상 수행된다.
+- 완전한 자동 갱신을 원하면 Hermes 세션 밖(외부 터미널, `Update-Hermes.bat` 더블클릭)에서 실행하세요.
 
 **토글** (`hermes-setup.json` > `systemUpdate`): `winget` / `scoop` / `hermes` 세그먼트,
 `restartRunning`(재실행queue), `wingetTimeoutSeconds`(기본 3600).

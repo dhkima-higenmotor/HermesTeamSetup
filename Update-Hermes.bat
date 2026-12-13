@@ -7,7 +7,9 @@ rem  -> hermes desktop --build-only -> re-apply team config (provider/image/skil
 rem  -> relaunch programs that were closed for the update
 rem  Running update targets are closed gracefully and relaunched automatically.
 rem  Self-kill guard: when launched from inside a Hermes session the gateway is
-rem  NOT touched - run from an external terminal for full automation.
+rem  NOT touched and the 'hermes update' step is SKIPPED (hermes update stops
+rem  the gateway itself and would cascade-kill this script). For full
+rem  automation run from an external terminal (double-click outside Hermes).
 rem ------------------------------------------------------------------
 set "DESKTOP=source"
 
