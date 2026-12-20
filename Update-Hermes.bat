@@ -3,7 +3,7 @@ setlocal
 rem ------------------------------------------------------------------
 rem  Hermes Team Setup - FULL SYSTEM UPDATE (double-click)
 rem  Order: winget upgrade -> scoop (itself/buckets/apps) -> hermes update
-rem  -> hermes desktop --build-only -> re-apply team config (provider/image/skills)
+rem  -> hermes desktop --build-only -> re-apply team config (provider/image/skills/guard/plugins)
 rem  -> relaunch programs that were closed for the update
 rem  Running update targets are closed gracefully and relaunched automatically.
 rem  Self-kill guard: when launched from inside a Hermes session the gateway is

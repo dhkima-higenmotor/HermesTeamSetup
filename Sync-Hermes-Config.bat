@@ -3,7 +3,7 @@ setlocal
 rem ------------------------------------------------------------------
 rem  Hermes Team Setup - APPLY TEAM CONFIG (double-click)
 rem  For PCs where Hermes is ALREADY installed: re-applies only the team
-rem  standard settings (provider / image-gen model / skills bundle / loop guard).
+rem  standard settings (provider / image-gen model / skills bundle / loop guard / team plugins).
 rem  No winget/scoop updates, no hermes update, nothing is removed.
 rem  Idempotent: already-applied items are reported as SKIP.
 rem ------------------------------------------------------------------

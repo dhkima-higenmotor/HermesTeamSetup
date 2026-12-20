@@ -14,7 +14,7 @@
 | `Sync-Hermes-Config.bat` | 더블클릭 팀 표준 설정 재적용 (기 설치 PC: 프로바이더·이미지·스킬·가드·플러그인, 업데이트 없음) |
 | `Setup-Hermes.ps1` | 실제 엔진 (PowerShell 5.1 이상) |
 | `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·플러그인·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
-| `plugins/` | 팀 표준 플러그인 번들 (이미지: `image_gen/qwen-local` + 로컬 플러그인: `dsh-subagent`, `delegation/named-agents`, `model-providers/*`, `image_gen/beelink`) — 배포 대상: `%LOCALAPPDATA%\hermes\plugins\` |
+| `plugins/` | 팀 표준 플러그인 번들 (이미지: `image_gen/qwen-local` + 로컬 플러그인: `dsh-subagent`, `delegation/named-agents`, `model-providers/*`) — 배포 대상: `%LOCALAPPDATA%\hermes\plugins\` |
 | `skills/` | 팀 표준 Hermes 스킬 번들 (배포 대상: `%LOCALAPPDATA%\hermes\skills\`) |
 
 ## git 사용법
@@ -108,13 +108,13 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
     `hermes plugins enable` 로 활성화 (상태 게이트 멱등). `google`/`qqbot`/`weixin`/
     `hermes-mobile-app-connector` 는 신규 PC 에서 Hermes 기본 설치일 수 있어 자동으로 SKIP 됩니다.
   - `bundles` — 프로젝트 `plugins/<경로>` 번들(`dsh-subagent`, `delegation/named-agents`,
-    `model-providers/antigravity-acp`, `model-providers/opencode-acp`, `image_gen/beelink`):
+    `model-providers/antigravity-acp`, `model-providers/opencode-acp`):
     내용 해시 비교로 멱등 배포 후 `<경로>` 형식으로 활성화합니다.
 - `degeneracy-guard` 는 `degeneracyGuard` 섹션, `image_gen/qwen-local` 은 `imageGen` 섹션이
   담당하므로 이 목록에 포함하지 않습니다.
 - 자격 증명이 필요한 플러그인(`homeassistant` URL/토큰, `qqbot`/`weixin` 봇 키 등)은 자격 증명 없이
-  유휴 상태로 설치·활성화만 됩니다. `image_gen/beelink` 는 개인 폴백 게이트웨이(Tailscale)라
-  팀망에서 동작하지 않을 수 있습니다. 원치 않는 플러그인은 JSON 에서 해당 줄만 지르면 됩니다.
+  유휴 상태로 설치·활성화만 됩니다. `image_gen/beelink` 는 개인 폴백 게이트웨이(Tailscale)라 팀 표준에서 제외했습니다.
+  원치 않는 플러그인은 JSON 에서 해당 줄만 지르면 됩니다.
 - 끄기: `plugins.enabled=false`. 수동 확인: `-Mode check` 의 '팀 플러그인 설치/활성화' 행.
 
 **팀 표준 반복 루프 가드 (degeneracy-guard)**
