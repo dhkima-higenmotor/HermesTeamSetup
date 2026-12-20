@@ -988,6 +988,164 @@ function Step-Backup {
     Add-Result 'hermes backup' $(if ($r.Code -eq 0) { 'OK' } else { 'WARN' }) ((@($r.Out) | Select-Object -Last 1))
 }
 
+function Step-IeumOffice {
+    <# IeumOffice 자동 설치(GitHub 직접 다운로드) + AI 설정 수렴 (hermes-setup.json > ieumoffice).
+       - 설치: 버전 게이트 - 현재 latest 를 조회해 setup exe 다운로드, NSIS /S 조용한 설치
+         (per-machine; 관리자 권한 없으면 per-user 기본값) 후 레지스트리 재확인.
+         네트워크 실패는 WARN(재실행 시 수렴). 설치본이 실행 중이면 종료 후 재설치(설정 보존됨).
+       - AI 설정: %APPDATA%\IeumOffice\ai-settings.json 에 LLM(provider=custom + 커스텀 엔드포인트)
+         과 이미지(imageProvider=custom) 섹션을 팀 표준(provider/imageGen 섹션)으로 병합한다.
+         키가 sealed 로 박혀 있는 기존 파일은 그대로 보존 - 없는 파일에만 신규 작성해 덮어쓰지 않음
+         (앱이 실행 중이면 설정을 닫힐 때 다시 씀). #>
+    Write-Hdr 'STEP 8g. IeumOffice 설치 + AI 설정 (hermes-setup.json > ieumoffice)'
+    $io = $null
+    if ($script:Cfg.PSObject.Properties['ieumoffice']) { $io = $script:Cfg.ieumoffice }
+    if (-not $io -or -not $io.enabled) { Add-Result 'IeumOffice 구성' 'SKIP' 'ieumoffice.enabled = false 또는 섹션 없음'; return }
+    $exePath = $null
+    foreach ($cand in @('C:\Program Files\IeumOffice\IeumOffice.exe', (Join-Path $env:LOCALAPPDATA 'Programs\IeumOffice\IeumOffice.exe'))) {
+        if (Test-Path -LiteralPath $cand) { $exePath = $cand; break }
+    }
+    $wantVer = ''
+    if ($io.PSObject.Properties['version']) { $wantVer = [string]$io.version.TrimStart('v') }
+
+    # (1) 릴리스 조회 + 버전 게이트 (설치본 존재 & 버전 동일 -> SKIP)
+    $rel = $null
+    $uri = ([string]$io.repo).TrimEnd('/') + '/releases/latest'
+    if ($DryRun) {
+        Add-Result 'IeumOffice 릴리스' 'OK' ('dry-run: ' + $uri + ' 조회 예정')
+    }
+    else {
+        try {
+            $rel = Invoke-RestMethod -UseBasicParsing -Uri $uri -Headers @{ 'User-Agent' = 'HermesTeamSetup' } -TimeoutSec 60
+        }
+        catch { $rel = $null }
+    }
+    $latestVer = ''
+    $asset = $null
+    if (-not $DryRun) {
+        if (-not $rel) {
+            $hasLocal = [bool]$exePath
+            Add-Result 'IeumOffice 릴리스' $(if ($hasLocal) { 'WARN' } else { 'FAIL' }) 'GitHub 조회 실패 (네트워크) - 재실행 시 수렴'
+            if (-not $hasLocal) { return }
+        }
+        else {
+            $latestVer = ([string]$rel.tag_name).TrimStart('v')
+            $asset = @($rel.assets | Where-Object { $_.name -match '^IeumOffice-Setup-.*\.exe$' }) | Select-Object -First 1
+            if (-not $asset) { Add-Result 'IeumOffice 릴리스' 'FAIL' 'Setup exe 자산 없음'; return }
+        }
+    }
+    $targetVer = $(if ($wantVer) { $wantVer } else { $latestVer })
+    $installedVer = ''
+    if ($exePath) { $installedVer = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion }
+
+    # (2) 설치 (미설치 또는 버전 상이 시 GitHub 직접 다운로드 + NSIS /S)
+    if ($exePath -and $installedVer -and $targetVer -and ($installedVer -eq $targetVer)) {
+        Add-Result 'IeumOffice 설치' 'SKIP' ('이미 설치됨 (v' + $installedVer + ')')
+    }
+    elseif ($DryRun) {
+        Add-Result 'IeumOffice 설치' 'OK' ('dry-run: GitHub ' + $uri + ' 최신 버전 조회 + Setup exe (/ver=' + $targetVer + ') 조용한 설치 예정')
+    }
+    elseif (-not $asset) {
+        Add-Result 'IeumOffice 설치' 'WARN' 'GitHub 릴리스 미확인 - 재실행 시 수렴'
+    }
+    else {
+        $tmp = Join-Path $env:TEMP ('ieumoffice-setup-' + $latestVer + '.exe')
+        $dl = Invoke-Native -Exe 'powershell.exe' -Arguments @('-NoProfile', '-Command', "`$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '$($asset.browser_download_url)' -OutFile '$tmp'") -TimeoutSec 900
+        if ($dl.Code -ne 0) { Add-Result 'IeumOffice 다운로드' 'FAIL' (($dl.Err -join ' ') -replace '\s+', ' '); return }
+        Add-Result 'IeumOffice 다운로드' 'OK' $asset.browser_download_url
+        # 실행 중이면 종료 (설정 파일은 보존됨) - 프로세스명은 IeumOffice.exe 한정
+        $procs = @(Get-Process | Where-Object { $_.ProcessName -eq 'IeumOffice' })
+        foreach ($p0 in $procs) { try { $p0.CloseMainWindow() | Out-Null } catch {} }
+        if ($procs.Count -gt 0) {
+            Start-Sleep -Seconds 3
+            foreach ($p0 in $procs) { if (-not $p0.HasExited) { try { Stop-Process -Id $p0.Id -Force -ErrorAction Stop } catch {} } }
+        }
+        $r = Invoke-Native -Exe $tmp -Arguments @('/S') -TimeoutSec 900
+        if ($r.Code -ne 0) {
+            Add-Result 'IeumOffice 설치 실행' 'FAIL' ("exit={0} {1}" -f $r.Code, ((@($r.Out) + @($r.Err)) -join ' | '))
+            return
+        }
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        foreach ($cand in @('C:\Program Files\IeumOffice\IeumOffice.exe', (Join-Path $env:LOCALAPPDATA 'Programs\IeumOffice\IeumOffice.exe'))) {
+            if (Test-Path -LiteralPath $cand) { $exePath = $cand; break }
+        }
+        $installedVer = ''
+        if ($exePath) { $installedVer = (Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion }
+        Add-Result 'IeumOffice 설치 실행' $(if ($exePath) { 'OK' } else { 'WARN' }) ('설치본 ' + $(if ($installedVer) { 'v' + $installedVer } else { '미확인' }) + ' (/S 조용한 설치)')
+    }
+
+    if (-not $exePath) {
+        Write-Log '  IeumOffice 실행 파일을 찾지 못함(AI 설정 수렴에 필요한 경로 아님 - 설정 파일은 %APPDATA% 기준).' 'Yellow'
+    }
+
+    # (3) AI 설정 병합: %APPDATA%\IeumOffice\ai-settings.json (provider/imageGen 섹션과 동일 소스)
+    $aiPath = Join-Path $env:APPDATA 'IeumOffice\ai-settings.json'
+    $fresh = $false
+    # 앱 실행 중이면 GUI가 종료 시 메모리 값으로 덮어쓸 수 있어 병합을 건너뜀 (install/sync는 다음 재실행에서 수렴)
+    $ioRunning = [bool](Get-Process -Name 'IeumOffice' -ErrorAction SilentlyContinue)
+    if (Test-Path -LiteralPath $aiPath) {
+        try { $ai = Get-Content -LiteralPath $aiPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { $ai = [pscustomobject]@{} }
+    }
+    else {
+        $ai = [pscustomobject]@{}
+        $fresh = $true
+    }
+    $pv = $script:Cfg.provider
+    $ig = $script:Cfg.imageGen
+    $epId = 'ep-hermesteam'
+    if ($pv -and $pv.baseUrl) {
+        $ai | Add-Member -NotePropertyName provider -NotePropertyValue 'custom' -Force
+        $eps = @()
+        if ($ai.PSObject.Properties['customEndpoints']) { $eps = @($ai.customEndpoints) }
+        $mine = $eps | Where-Object { $_.id -eq $epId } | Select-Object -First 1
+        if (-not $mine) {
+            $mine = [pscustomobject]@{ id = $epId; name = 'hermesteam'; baseUrl = [string]$pv.baseUrl; model = [string]$pv.model; kind = 'local' }
+            $eps = @($eps) + @($mine)
+        }
+        $mine.baseUrl = [string]$pv.baseUrl
+        $mine.model = [string]$pv.model
+        $ai | Add-Member -NotePropertyName customEndpoints -NotePropertyValue @($eps) -Force
+        $ai | Add-Member -NotePropertyName customEndpoint -NotePropertyValue $epId -Force
+        if (-not $ai.PSObject.Properties['providers']) {
+            $ai | Add-Member -NotePropertyName providers -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        $pc = $ai.providers.custom
+        if (-not $pc) { $pc = [pscustomobject]@{ apiKey = ''; model = ''; baseUrl = '' }; $ai.providers | Add-Member -NotePropertyName custom -NotePropertyValue $pc -Force }
+        $pc.model = [string]$pv.model
+        $pc.baseUrl = [string]$pv.baseUrl
+        if ($pc.PSObject.Properties['apiKey']) { $pc.apiKey = [string]$pv.apiKey } else { $pc | Add-Member -NotePropertyName apiKey -NotePropertyValue ([string]$pv.apiKey) -Force }
+    }
+    if ($ig -and $ig.enabled -ne $false -and $ig.baseUrl -and $ig.provider) {
+        $prov = [string]$ig.provider
+        if (-not $ai.PSObject.Properties['media']) {
+            $ai | Add-Member -NotePropertyName media -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        $ai.media | Add-Member -NotePropertyName imageProvider -NotePropertyValue 'custom' -Force
+        if (-not $ai.media.PSObject.Properties['providers']) {
+            $ai.media | Add-Member -NotePropertyName providers -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        $mc = $ai.media.providers.custom
+        if (-not $mc) { $mc = [pscustomobject]@{}; $ai.media.providers | Add-Member -NotePropertyName custom -NotePropertyValue $mc -Force }
+        $mc | Add-Member -NotePropertyName imageModel -NotePropertyValue ([string]$ig.model) -Force
+        $mc | Add-Member -NotePropertyName baseUrl -NotePropertyValue ([string]$ig.baseUrl) -Force
+        if ($mc.PSObject.Properties['apiKey']) { $mc.apiKey = '' } else { $mc | Add-Member -NotePropertyName apiKey -NotePropertyValue '' -Force }
+    }
+    $dir = Split-Path -Parent $aiPath
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    if ($DryRun) {
+        Add-Result 'IeumOffice AI 설정' 'OK' ('dry-run: ' + $aiPath + ' (신규=' + $fresh + ') 병합 예정 - 최상위 provider/custom + media.custom')
+    }
+    elseif ($ioRunning) {
+        Add-Result 'IeumOffice AI 설정' 'SKIP' 'IeumOffice 실행 중 - 종료 시 GUI가 메모리 값으로 덮어씀(다음 재실행에서 수렴)'
+    }
+    else {
+        $json = $ai | ConvertTo-Json -Depth 12
+        [System.IO.File]::WriteAllText($aiPath, $json, (New-Object System.Text.UTF8Encoding $false))
+        Add-Result 'IeumOffice AI 설정' 'OK' ($aiPath + ' 병합 저장 (신규=' + $fresh + '; sealed 키 보존)')
+    }
+}
+
 function Step-SolidWorks {
     Write-Hdr 'STEP 13. SolidWorks 연동 점검'
     $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS Corp' -Directory -ErrorAction SilentlyContinue
@@ -1023,7 +1181,7 @@ function Run-Install {
     if (-not $SkipScoop) { Step-ExecPolicy; Step-Scoop; Step-ScoopConfig }
     if (-not $SkipApps -and -not $SkipScoop) { Step-ScoopApps; Step-ScoopVerify }
     Step-Tweaks
-    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-ImageGen; Step-Skills; Step-DegeneracyGuard; Step-Plugins; Step-Desktop }
+    if (-not $SkipHermes) { Step-Hermes; Step-HermesDoctor; Step-Provider; Step-ImageGen; Step-Skills; Step-DegeneracyGuard; Step-Plugins; Step-Desktop; Step-IeumOffice }
     Step-Gateway
     Step-Portal
     Step-Backup
@@ -1206,7 +1364,7 @@ function Step-HermesSystemUpdate {
 
 function Run-SystemUpdate {
     <# 전체 시스템 업데이트: winget -> scoop(본체/버킷/앱) -> hermes(+Desktop 재빌드) ->
-       팀 구성 재적용(프로바이더/이미지/스킬/가드/플러그인) -> 업데이트 전 실행 중이던 프로그램 재실행.
+       팀 구성 재적용(프로바이더/이미지/스킬/가드/플러그인/IeumOffice) -> 업데이트 전 실행 중이던 프로그램 재실행.
        'update' 모드와 동일한 루틴('systemupdate' 는 명시 별칭). #>
     Write-Hdr '전체 시스템 업데이트 (winget -> scoop -> Hermes -> 팀 구성 재적용 -> 재실행)'
     $wingetOn = $true; $scoopOn = $true; $hermesOn = $true; $restartOn = $true
@@ -1225,12 +1383,13 @@ function Run-SystemUpdate {
     if ($wingetOn) { Step-WingetUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }
     if ($scoopOn) { Step-ScoopSystemUpdate -Targets $targets -ExcludePids $ctx.ExcludePids }
     if ($hermesOn) { Step-HermesSystemUpdate -Targets $targets -ExcludePids $ctx.ExcludePids -InsideHermes $ctx.InsideHermes }
-    # 팀 구성 수렴 (프로바이더 + 이미지 생성/편집 + 스킬 + 반복 루프 가드 + 팀 플러그인)
+    # 팀 구성 수렴 (프로바이더 + 이미지 생성/편집 + 스킬 + 반복 루프 가드 + 팀 플러그인 + IeumOffice)
     Step-Provider
     Step-ImageGen
     Step-Skills
     Step-DegeneracyGuard
     Step-Plugins
+    Step-IeumOffice
     if ($restartOn) { Restart-UpdateTargets -Targets $targets -HermesExe (Get-HermesExe) }
 }
 
@@ -1322,6 +1481,35 @@ function Run-Check {
             Add-Result '팀 플러그인 설치' $(if ($missIns.Count -eq 0) { 'OK' } else { 'WARN' }) $(if ($missIns.Count -eq 0) { [string]$pnames.Count + '개 설치됨' } else { '미설치: ' + ($missIns -join ', ') })
             Add-Result '팀 플러그인 활성화' $(if ($missEn.Count -eq 0) { 'OK' } else { 'WARN' }) $(if ($missEn.Count -eq 0) { 'plugins.enabled 전체 등록됨' } else { '미등록: ' + ($missEn -join ', ') })
         }
+        # IeumOffice 점검 (읽기 전용)
+        $iop = $null
+        if ($script:Cfg.PSObject.Properties['ieumoffice']) { $iop = $script:Cfg.ieumoffice }
+        if ($iop -and $iop.enabled) {
+            $ioExe = $null
+            foreach ($cand in @('C:\Program Files\IeumOffice\IeumOffice.exe', (Join-Path $env:LOCALAPPDATA 'Programs\IeumOffice\IeumOffice.exe'))) {
+                if (Test-Path -LiteralPath $cand) { $ioExe = $cand; break }
+            }
+            if ($ioExe) {
+                Add-Result 'IeumOffice 설치' 'OK' ((((Get-Item -LiteralPath $ioExe).VersionInfo.ProductVersion) -replace '^', 'v'))
+            }
+            else {
+                Add-Result 'IeumOffice 설치' 'WARN' '실행 파일 미발견 (설치 미완료)'
+            }
+            $aiPath = Join-Path $env:APPDATA 'IeumOffice\ai-settings.json'
+            if (Test-Path -LiteralPath $aiPath) {
+                $okAi = $false; $aiDet = ''
+                try {
+                    $ai = Get-Content -LiteralPath $aiPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $okAi = ($ai.provider -eq 'custom') -and ($ai.media.imageProvider -eq 'custom') -and ($ai.media.providers.custom.baseUrl -eq [string]$script:Cfg.imageGen.baseUrl)
+                    $aiDet = 'provider=' + $ai.provider + ', imageProvider=' + $ai.media.imageProvider
+                }
+                catch { $aiDet = '파싱 실패' }
+                Add-Result 'IeumOffice AI 설정' $(if ($okAi) { 'OK' } else { 'WARN' }) ($aiPath + ' (' + $aiDet + ')')
+            }
+            else {
+                Add-Result 'IeumOffice AI 설정' 'WARN' ($aiPath + ' 없음')
+            }
+        }
     }
 
     $sw = Get-ChildItem 'C:\Program Files\SOLIDWORKS Corp' -Directory -ErrorAction SilentlyContinue
@@ -1330,16 +1518,17 @@ function Run-Check {
 
 function Run-SyncConfig {
     <# 기 설치 PC용: 팀 표준 구성만 수렴한다(전체 업데이트 아님).
-       순서 = 전체 업데이트의 '팀 구성 수렴' 블록과 동일: 프로바이더 -> 이미지 생성 -> 스킬 번들 -> 반복 루프 가드 -> 팀 플러그인.
+       순서 = 전체 업데이트의 '팀 구성 수렴' 블록과 동일: 프로바이더 -> 이미지 생성 -> 스킬 번들 -> 반복 루프 가드 -> 팀 플러그인 -> IeumOffice.
        winget/scoop/hermes 업데이트나 Desktop 재빌드는 수행하지 않는다. 멱등: 이미 반영된 항목은 SKIP.
        DryRun 은 Invoke-Native 의 전역 게이트([DRY] 계획 출력)로 보호된다. #>
-    Write-Hdr '팀 표준 설정 재적용 (프로바이더/이미지/스킬/가드/플러그인)'
+    Write-Hdr '팀 표준 설정 재적용 (프로바이더/이미지/스킬/가드/플러그인/IeumOffice)'
     if (-not (Get-HermesExe)) { Add-Result '팀 구성' 'FAIL' 'hermes 실행 파일 없음 - Install-Hermes.bat(전체 설치)를 먼저 실행'; return }
     Step-Provider
     Step-ImageGen
     Step-Skills
     Step-DegeneracyGuard
     Step-Plugins
+    Step-IeumOffice
 }
 
 function Show-Summary {

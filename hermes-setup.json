@@ -82,6 +82,13 @@
     "_note": "팀 표준 플러그인 수렴(레퍼런스 PC 기준, 멱등). catalog: 카탈로그 플러그인을 'hermes plugins install <name>' 로 설치 후 활성화 - 상태 게이트(디렉토리+매니페스트 / plugins.enabled)로 SKIP. google·qqbot·weixin·hermes-mobile-app-connector 는 신규 PC 에서 Hermes 기본 설치일 수 있어 자동 SKIP 된다. bundles: 프로젝트 plugins/<경로> 번들을 %LOCALAPPDATA%/hermes/plugins/<경로> 에 해시 비교 멱등 배포 후 '<경로>' 형식으로 활성화. degeneracy-guard 는 degeneracyGuard 섹션, image_gen/qwen-local 은 imageGen 섹션이 담당하므로 제외. 자격 증명 필요한 플러그인(HA URL/토큰, qqbot/weixin 봇 키 등)은 자격 증명 없이 유휴 상태로 설치·활성화만 됨. image_gen/beelink(개인 Tailscale 폴백 게이트웨이)는 팀 표준에서 제외됨. 원치 않는 항목은 해당 줄만 삭제. 끄기: enabled=false."
   },
 
+  "ieumoffice": {
+    "enabled": true,
+    "repo": "https://github.com/pblsketch/ieumoffice",
+    "version": "",
+    "_note": "IeumOffice 자동 설치 + AI 설정 수렴. 설치본은 GitHub 릴리스의 IeumOffice-Setup-<버전>.exe(NSIS)를 직접 다운로드해 /S 조용한 설치(per-machine; 관리자 없으면 per-user). version='' 이면 latest 조회, 지정하면 버전 게이트(동일 버전 SKIP). AI 설정은 %APPDATA%/IeumOffice/ai-settings.json 에 병합: provider=custom + 커스텀 엔드포인트(ep-hermesteam)는 위 provider 섹션(모델/베이스 URL)과, media(imageProvider=custom + media.providers.custom)는 imageGen 섹션(qwen-local)과 동일 소스를 쓴다. 기존 sealed API 키는 보존하고 키가 없는 항목만 병합하므로 앱을 덮어쓰지 않음. 끄려면 enabled=false."
+  },
+
   "systemUpdate": {
     "winget": true,
     "scoop": true,

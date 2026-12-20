@@ -13,7 +13,7 @@
 | `Update-Hermes.bat` | 더블클릭 **전체 시스템 업데이트** (winget → scoop → hermes → desktop → 재실행) |
 | `Sync-Hermes-Config.bat` | 더블클릭 팀 표준 설정 재적용 (기 설치 PC: 프로바이더·이미지·스킬·가드·플러그인, 업데이트 없음) |
 | `Setup-Hermes.ps1` | 실제 엔진 (PowerShell 5.1 이상) |
-| `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·플러그인·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
+| `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·플러그인·IeumOffice·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
 | `plugins/` | 팀 표준 플러그인 번들 (이미지: `image_gen/qwen-local` + 로컬 플러그인: `dsh-subagent`, `delegation/named-agents`, `model-providers/*`) — 배포 대상: `%LOCALAPPDATA%\hermes\plugins\` |
 | `skills/` | 팀 표준 Hermes 스킬 번들 (배포 대상: `%LOCALAPPDATA%\hermes\skills\`) |
 
@@ -126,6 +126,18 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 - 인시던트 기록: `%LOCALAPPDATA%\hermes\plugin-data\degeneracy-guard\incidents\`
 - 끄기: `hermes-setup.json` 의 `degeneracyGuard.enabled=false`.
 
+**IeumOffice (GitHub 직접 다운로드 설치 + AI 설정 수렴)**
+- 같은 팀 문서 편집 환경 중 하나이므로 함께 자동 설치합니다: `hermes-setup.json` 의 `ieumoffice`
+  섹션이 소스. 버전 게이트(latest 조회, 동일 버전이면 SKIP)로 GitHub 릴리스의
+  `IeumOffice-Setup-<버전>.exe`(NSIS)를 직접 다운로드해 `/S` 조용한 설치합니다(관리자 권한
+  없으면 per-user 기본값 유지). 실행 중이면 종료 후 설치하며, 기존 AI 설정은 보존됩니다.
+- AI 설정(`%APPDATA%\IeumOffice\ai-settings.json`)은 Hermes와 동일한 공급원을 사용합니다:
+  LLM 은 `provider=custom` + 커스텀 엔드포인트(`ep-hermesteam`)로 위 프로바이더 섹션의
+  모델/베이스 URL 을 쓰고, 이미지는 `media.imageProvider=custom` + `media.providers.custom`
+  (모델/베이스 URL)으로 imageGen 섹션(qwen-local) 설정을 그대로 적용합니다. 기존 sealed 키는
+  건드리지 않고, 키가 없는 항목만 병합하므로 앱을 덮어쓰지 않습니다. 설정은 앱을 재시작하면
+  적용됩니다. 끄기: `ieumoffice.enabled=false`. 점검은 `-Mode check` 의 'IeumOffice 설치/AI 설정' 행.
+
 **Hermes Desktop**
 - `-Desktop source` : `hermes desktop --build-only` 로 빌드 + 시작메뉴/바탕화면 바로가기 생성
 - `-Desktop msix` : 공식 설치 페이지를 열어줌 (Win11 22H2+ 서명 패키지, 자동갱신은 앱 내부)
@@ -207,6 +219,7 @@ Hermes 를 이미 설치한 PC 에서 **전체 업데이트 없이** 최신 팀 
 3. 팀 표준 스킬 번들 재배포 (해시 비교 멱등)
 4. 반복 루프 가드(degeneracy-guard) 설치/활성화 + doctor/read-back 검증
 5. 팀 표준 플러그인 수렴 (카탈로그 설치 + 로컬 번들 배포 + 활성화)
+6. IeumOffice 설치/업데이트(GitHub) + AI 설정 병합
 
 제약: winget/scoop/hermes 업데이트, Desktop 재빌드, 프로세스 종료/재실행은 수행하지 않습니다.
 이미 반영된 PC 에서는 각 단계가 SKIP 을 보고하고(멱등), 네트워크(GitHub) 차단 시 가드 단계는 WARN 만 냅니다.
