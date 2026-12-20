@@ -1,0 +1,7 @@
+name: beelink
+version: 1.0.0
+description: "beelink (Open WebUI) image backend — Qwen-Image-2.1-Turbo text-to-image and image editing through the OpenAI-compatible /api/v1/images endpoints on https://beelink.tail99daff.ts.net."
+author: dhkima
+kind: backend
+requires_env:
+  - BEELINK_API_KEY

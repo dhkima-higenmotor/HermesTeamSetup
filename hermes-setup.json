@@ -62,6 +62,27 @@
     "_note": "소형 LLM 반복(퇴화) 루프 대응: 큐레이션 카탈로그 플러그인 degeneracy-guard 를 설치/활성화한다. 스트림 반복 감지·퇴화 출력 대체·루프 형태 도구 호출의 승인 게이트(무응답=거부, fail-closed)를 제공. allowTools 는 DEGENERACY_GUARD_ALLOW_TOOLS(쉼표 구분 도구명)로 설정되어 게이트웨이 재시작 후 적용. 끄려면 enabled=false."
   },
 
+  "plugins": {
+    "enabled": true,
+    "catalog": [
+      "google",
+      "hermes-lang-ko-plus",
+      "hermes-mobile-app-connector",
+      "homeassistant",
+      "hwpx-plugin",
+      "qqbot",
+      "weixin"
+    ],
+    "bundles": [
+      "dsh-subagent",
+      "delegation/named-agents",
+      "model-providers/antigravity-acp",
+      "model-providers/opencode-acp",
+      "image_gen/beelink"
+    ],
+    "_note": "팀 표준 플러그인 수렴(레퍼런스 PC 기준, 멱등). catalog: 카탈로그 플러그인을 'hermes plugins install <name>' 로 설치 후 활성화 - 상태 게이트(디렉토리+매니페스트 / plugins.enabled)로 SKIP. google·qqbot·weixin·hermes-mobile-app-connector 는 신규 PC 에서 Hermes 기본 설치일 수 있어 자동 SKIP 된다. bundles: 프로젝트 plugins/<경로> 번들을 %LOCALAPPDATA%/hermes/plugins/<경로> 에 해시 비교 멱등 배포 후 '<경로>' 형식으로 활성화. degeneracy-guard 는 degeneracyGuard 섹션, image_gen/qwen-local 은 imageGen 섹션이 담당하므로 제외. 자격 증명 필요한 플러그인(HA URL/토큰, qqbot/weixin 봇 키 등)은 자격 증명 없이 유휴 상태로 설치·활성화만 됨. image_gen/beelink 는 개인 폴백 게이트웨이(Tailscale)라 팀망에서 동작하지 않을 수 있음. 원치 않는 항목은 해당 줄만 삭제. 끄기: enabled=false."
+  },
+
   "systemUpdate": {
     "winget": true,
     "scoop": true,

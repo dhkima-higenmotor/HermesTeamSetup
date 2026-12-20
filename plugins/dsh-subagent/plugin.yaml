@@ -1,0 +1,6 @@
+name: dsh-subagent
+version: 0.1.0
+description: "Run a DeepSeek Harness (dsh) headless task as a Hermes subagent tool; returns the final answer plus a raw NDJSON run log."
+author: dhkima
+provides_tools:
+  - dsh_delegate

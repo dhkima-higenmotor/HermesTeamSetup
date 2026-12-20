@@ -1,6 +1,6 @@
 # Hermes Agent 팀 배포용 설치 스크립트 (Windows 10/11)
 
-한 번 실행하면 **Scoop → 개발 도구체인 → Hermes Agent → 팀 표준 구성(LLM/이미지/스킬) → Hermes Desktop**
+한 번 실행하면 **Scoop → 개발 도구체인 → Hermes Agent → 팀 표준 구성(LLM/이미지/스킬/플러그인) → Hermes Desktop**
 순서로 설치하고, 결과를 로그/요약 테이블로 남깁니다. 재실행해도 안전합니다(멱등).
 이 폴더는 **git 프로젝트**입니다(변경 이력 = 팀 표준 변경 이력).
 
@@ -11,10 +11,10 @@
 | `Install-Hermes.bat` | 더블클릭 설치 (기본: standard + Desktop 소스 빌드 + Portal 로그인 + Gateway 등록) |
 | `Check-Hermes.bat` | 더블클릭 상태 점검 (**읽기 전용**, 아무것도 변경하지 않음) |
 | `Update-Hermes.bat` | 더블클릭 **전체 시스템 업데이트** (winget → scoop → hermes → desktop → 재실행) |
-| `Sync-Hermes-Config.bat` | 더블클릭 팀 표준 설정 재적용 (기 설치 PC: 프로바이더·이미지·스킬·가드, 업데이트 없음) |
+| `Sync-Hermes-Config.bat` | 더블클릭 팀 표준 설정 재적용 (기 설치 PC: 프로바이더·이미지·스킬·가드·플러그인, 업데이트 없음) |
 | `Setup-Hermes.ps1` | 실제 엔진 (PowerShell 5.1 이상) |
-| `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
-| `plugins/image_gen/qwen-local/` | 팀 표준 이미지 생성/편집 플러그인 번들 (배포 대상: `%LOCALAPPDATA%\hermes\plugins\`) |
+| `hermes-setup.json` | 설치할 앱 목록·버킷·프로바이더·이미지·플러그인·업데이트 토글·타임아웃. 팀 실정에 맞게 이 파일만 수정 |
+| `plugins/` | 팀 표준 플러그인 번들 (이미지: `image_gen/qwen-local` + 로컬 플러그인: `dsh-subagent`, `delegation/named-agents`, `model-providers/*`, `image_gen/beelink`) — 배포 대상: `%LOCALAPPDATA%\hermes\plugins\` |
 | `skills/` | 팀 표준 Hermes 스킬 번들 (배포 대상: `%LOCALAPPDATA%\hermes\skills\`) |
 
 ## git 사용법
@@ -52,11 +52,12 @@ git clone "\\hmcwfs01\기술연구소$\58-3 기구팀 공유폴더\HermesTeamSet
 # 관리용 최소 구성 (GUI 도구 제외)
 .\Setup-Hermes.ps1 -SetupProfile minimal -Desktop none
 
-# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성 / 가드 구성 / 팀 설정 재적용
+# 상태 점검 / 전체 시스템 업데이트 / 이미지 구성 / 가드 구성 / 플러그인 구성 / 팀 설정 재적용
 .\Setup-Hermes.ps1 -Mode check
 .\Setup-Hermes.ps1 -Mode update          # = -Mode systemupdate (전체 시스템 업데이트)
 .\Setup-Hermes.ps1 -Mode imagegen        # 이미지 생성/편집 구성만 (재)적용
 .\Setup-Hermes.ps1 -Mode guards          # 반복 루프 가드(degeneracy-guard) 구성만 (재)적용
+.\Setup-Hermes.ps1 -Mode plugins          # 팀 표준 플러그인(카탈로그 설치 + 로컬 번들 배포 + 활성화)만 (재)적용
 .\Setup-Hermes.ps1 -Mode sync            # 기 설치 PC에 팀 표준 설정만 재적용
 ```
 
@@ -99,6 +100,22 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 **팀 표준 스킬**
 - 프로젝트 `skills/` 이하가 `%LOCALAPPDATA%\hermes\skills\` 에 내용 해시 비교로 멱등 배포됩니다
   (현재: `team-windows-system-update`).
+
+**팀 표준 플러그인 (레퍼런스 PC 수렴)**
+- `hermes-setup.json` 의 `plugins` 섹션이 단일 소스이며, 설치/갱신/동기화 흐름 모두에 자동 포함됩니다.
+  - `catalog` — 카탈로그 플러그인(`google`, `hermes-lang-ko-plus`, `hermes-mobile-app-connector`,
+    `homeassistant`, `hwpx-plugin`, `qqbot`, `weixin`): 미설치 시 `hermes plugins install` 로 설치 후
+    `hermes plugins enable` 로 활성화 (상태 게이트 멱등). `google`/`qqbot`/`weixin`/
+    `hermes-mobile-app-connector` 는 신규 PC 에서 Hermes 기본 설치일 수 있어 자동으로 SKIP 됩니다.
+  - `bundles` — 프로젝트 `plugins/<경로>` 번들(`dsh-subagent`, `delegation/named-agents`,
+    `model-providers/antigravity-acp`, `model-providers/opencode-acp`, `image_gen/beelink`):
+    내용 해시 비교로 멱등 배포 후 `<경로>` 형식으로 활성화합니다.
+- `degeneracy-guard` 는 `degeneracyGuard` 섹션, `image_gen/qwen-local` 은 `imageGen` 섹션이
+  담당하므로 이 목록에 포함하지 않습니다.
+- 자격 증명이 필요한 플러그인(`homeassistant` URL/토큰, `qqbot`/`weixin` 봇 키 등)은 자격 증명 없이
+  유휴 상태로 설치·활성화만 됩니다. `image_gen/beelink` 는 개인 폴백 게이트웨이(Tailscale)라
+  팀망에서 동작하지 않을 수 있습니다. 원치 않는 플러그인은 JSON 에서 해당 줄만 지르면 됩니다.
+- 끄기: `plugins.enabled=false`. 수동 확인: `-Mode check` 의 '팀 플러그인 설치/활성화' 행.
 
 **팀 표준 반복 루프 가드 (degeneracy-guard)**
 - 소형/양자화 LLM 의 반복(퇴화) 루프 대응: 큐레이션 카탈로그 플러그인 `degeneracy-guard` 를
@@ -154,7 +171,7 @@ User PATH 등록. 이미 설치돼 있으면 건너뛰고 갱신 단계에서 `h
 ## 전체 시스템 업데이트 (`-Mode update` / `Update-Hermes.bat`)
 
 **winget → scoop(본체/버킷/앱) → hermes update → hermes desktop --build-only →
-팀 구성 재적용(프로바이더/이미지/스킬) → (업데이트 전 실행 중이던 프로그램 재실행)** 순서로 수행합니다.
+팀 구성 재적용(프로바이더/이미지/스킬/가드/플러그인) → (업데이트 전 실행 중이던 프로그램 재실행)** 순서로 수행합니다.
 
 **지능형 프로세스 처리**
 - Scoop 앱: `scoop\apps\<앱>\current\` 경로에서 실행 중인 프로세스를 먼저 우아 종료
@@ -189,6 +206,7 @@ Hermes 를 이미 설치한 PC 에서 **전체 업데이트 없이** 최신 팀 
 2. 이미지 생성/편집 모델 구성 재적용 (플러그인 번들 배포 + 활성화 + config 기록)
 3. 팀 표준 스킬 번들 재배포 (해시 비교 멱등)
 4. 반복 루프 가드(degeneracy-guard) 설치/활성화 + doctor/read-back 검증
+5. 팀 표준 플러그인 수렴 (카탈로그 설치 + 로컬 번들 배포 + 활성화)
 
 제약: winget/scoop/hermes 업데이트, Desktop 재빌드, 프로세스 종료/재실행은 수행하지 않습니다.
 이미 반영된 PC 에서는 각 단계가 SKIP 을 보고하고(멱등), 네트워크(GitHub) 차단 시 가드 단계는 WARN 만 냅니다.

@@ -1,0 +1,5 @@
+name: opencode-acp-profile
+kind: model-provider
+version: 0.1.0
+description: OpenCode CLI over ACP as a Hermes model route
+author: dhkima

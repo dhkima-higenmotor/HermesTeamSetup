@@ -1,0 +1,5 @@
+name: named-agents
+version: 0.1.0
+description: "Delegation backend that sends each subagent to the external CLI agent named in the task (antigravity / opencode), leaving the rest on the configured default route."
+author: dhkima
+kind: backend
